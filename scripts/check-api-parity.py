@@ -65,6 +65,11 @@ def extract_rust_handlers() -> set[str]:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     api_text = io.open(API_TS, encoding="utf-8").read()
     web_admin_text = io.open(WEB_ADMIN_RS, encoding="utf-8").read()
 

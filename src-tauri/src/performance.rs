@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+#[cfg(any(feature = "desktop", windows))]
 pub(crate) fn log(scope: &str, module: &str, started: Instant) {
     eprintln!(
         "[加载耗时][{scope}] {module}：{} ms",
