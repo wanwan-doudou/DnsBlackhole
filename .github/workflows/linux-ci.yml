@@ -52,7 +52,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 24.20.0
+          node-version-file: .node-version
           cache: pnpm
 
       - uses: Swatinem/rust-cache@v2
@@ -73,6 +73,7 @@ jobs:
         run: |
           python3 scripts/check-i18n.py
           python3 scripts/check-controls.py
+          python3 scripts/check-api-parity.py
 
       - name: Rust 格式检查
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
@@ -170,7 +171,7 @@ jobs:
           fi
 
       - name: 上传 Ubuntu Server DEB
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: DnsBlackhole-linux-amd64-server-deb
           path: dist-linux/dnsblackhole-server_*_amd64.deb

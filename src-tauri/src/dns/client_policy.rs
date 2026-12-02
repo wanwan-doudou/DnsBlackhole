@@ -24,6 +24,7 @@ pub(crate) struct ClientFilteringDecision<'a> {
     pub(crate) mode: ClientFilteringMode,
     pub(crate) source: Option<&'a str>,
     pub(crate) profile: &'a str,
+    pub(crate) scheduled: bool,
     profile_data: &'a ClientPolicyProfile,
 }
 
@@ -140,6 +141,7 @@ impl ClientFilteringPolicies {
             mode: profile.mode,
             source: matched.map(|rule| rule.source.as_str()),
             profile: &profile.name,
+            scheduled: matched.is_some_and(|r| r.schedule.is_some()),
             profile_data: profile,
         }
     }
@@ -317,6 +319,7 @@ mod tests {
 
         let monday_evening = policies.decision_at(client, 0, 21 * 60);
         assert_eq!(monday_evening.profile, "family");
+        assert!(monday_evening.scheduled);
         assert_eq!(
             monday_evening.blocked_service("www.tiktok.com"),
             Some("tiktok")
@@ -330,6 +333,7 @@ mod tests {
         assert_eq!(tuesday_morning.profile, "family");
         let sunday_morning = policies.decision_at(client, 6, 6 * 60);
         assert_eq!(sunday_morning.profile, "filter");
+        assert!(!sunday_morning.scheduled);
     }
 
     #[test]

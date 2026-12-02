@@ -67,6 +67,15 @@ impl ClientAccess {
         })
     }
 
+    pub(crate) fn policy(&self, ip: IpAddr) -> &'static str {
+        if self.blocked.matches(ip) || (self.allowed.has_rules() && !self.allowed.matches(ip)) {
+            "denied"
+        } else if self.allowed.has_rules() {
+            "allowed"
+        } else {
+            "default"
+        }
+    }
     pub(crate) fn check(&self, ip: IpAddr, now: u64) -> ClientAccessDecision {
         if self.blocked.matches(ip) {
             return ClientAccessDecision::Deny(format!("客户端 {ip} 在拒绝列表中"));

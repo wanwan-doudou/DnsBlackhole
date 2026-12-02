@@ -1,5 +1,6 @@
 import type { AppConfig, ViewName } from "./types";
 import { validateIpAddress, validateIpv4Address, validateIpv6Address } from "./client-policy-form";
+import { t } from "./i18n";
 
 export type ConfigValidationCode =
   | "ip_address"
@@ -21,6 +22,35 @@ export type ConfigValidationIssue = {
   code: ConfigValidationCode;
 };
 
+export function getConfigValidationMessage(code: ConfigValidationCode): string {
+  switch (code) {
+    case "ipv4_address":
+      return t("请输入有效的 IPv4 监听地址");
+    case "ip_address":
+      return t("请输入有效的 IPv4 或 IPv6 地址");
+    case "ipv6_address":
+      return t("请输入有效的 IPv6 地址，例如 ::、::1 或 fd00::1");
+    case "port":
+      return t("端口必须是 1–65535 之间的整数");
+    case "monitoring_port_conflict":
+      return t("监控接口端口不能与 DNS 监听端口相同");
+    case "rate_limit":
+      return t("每客户端限速必须是 0–100000 之间的整数");
+    case "cache_size":
+      return t("启用缓存时，缓存大小必须是 1 字节到 512 MB");
+    case "cache_ttl":
+      return t("缓存 TTL 必须在 0–604800 秒内，且最小值不能大于最大值");
+    case "cache_stale":
+      return t("乐观缓存最大陈旧时间必须在 60–604800 秒之间");
+    case "cache_prefetch":
+      return t("热门域名预取命中阈值必须在 2–10000 之间");
+    case "watchdog_interval":
+      return t("自恢复检查间隔必须在 10–3600 秒之间");
+    case "blocking_ttl":
+      return t("拦截响应 TTL 必须在 0–604800 秒之间");
+  }
+}
+
 export function validateConfigDraft(config: AppConfig): ConfigValidationIssue[] {
   const issues: ConfigValidationIssue[] = [];
   if (!validateIpv4Address(config.listen_host)) {
@@ -33,23 +63,24 @@ export function validateConfigDraft(config: AppConfig): ConfigValidationIssue[] 
     issues.push({ fieldId: "listen_ipv6_host", view: "dns", code: "ipv6_address" });
   }
   if (!integerInRange(config.rate_limit_per_second, 0, 100_000)) {
-    issues.push({ fieldId: "rate_limit_per_second", view: "security", code: "rate_limit" });
+    issues.push({ fieldId: "rate_limit_per_second", view: "diagnostics", code: "rate_limit" });
   }
+  // DNS 缓存配置位于 DNS 引擎页，修复历史版本误跳至 settings 的缺陷。
   if (config.dns_cache_enabled && !integerInRange(config.dns_cache_size, 1, 512 * 1024 * 1024)) {
-    issues.push({ fieldId: "dns_cache_size", view: "settings", code: "cache_size" });
+    issues.push({ fieldId: "dns_cache_size", view: "dns", code: "cache_size" });
   }
   if (
     !integerInRange(config.dns_cache_min_ttl, 0, 7 * 24 * 3600) ||
     !integerInRange(config.dns_cache_max_ttl, 0, 7 * 24 * 3600) ||
     (config.dns_cache_max_ttl > 0 && config.dns_cache_min_ttl > config.dns_cache_max_ttl)
   ) {
-    issues.push({ fieldId: "dns_cache_min_ttl", view: "settings", code: "cache_ttl" });
+    issues.push({ fieldId: "dns_cache_min_ttl", view: "dns", code: "cache_ttl" });
   }
   if (!integerInRange(config.dns_cache_optimistic_max_stale_seconds, 60, 7 * 24 * 3600)) {
-    issues.push({ fieldId: "dns_cache_optimistic_max_stale_seconds", view: "settings", code: "cache_stale" });
+    issues.push({ fieldId: "dns_cache_optimistic_max_stale_seconds", view: "dns", code: "cache_stale" });
   }
   if (!integerInRange(config.dns_cache_prefetch_hit_threshold, 2, 10_000)) {
-    issues.push({ fieldId: "dns_cache_prefetch_hit_threshold", view: "settings", code: "cache_prefetch" });
+    issues.push({ fieldId: "dns_cache_prefetch_hit_threshold", view: "dns", code: "cache_prefetch" });
   }
   if (!integerInRange(config.runtime_watchdog_interval_seconds, 10, 3600)) {
     issues.push({ fieldId: "runtime_watchdog_interval_seconds", view: "settings", code: "watchdog_interval" });
@@ -86,19 +117,19 @@ export function mapBackendConfigError(message: string): { fieldId: string; view:
     [/IPv6 监听地址/, "listen_ipv6_host", "dns"],
     [/监听地址/, "listen_host", "dns"],
     [/监听端口/, "listen_port", "dns"],
-    [/客户端过滤策略/, "client_filtering_rules", "security"],
-    [/客户端策略组/, "client_policy_groups", "security"],
-    [/允许客户端/, "allowed_clients", "security"],
-    [/拒绝客户端/, "blocked_clients", "security"],
-    [/每客户端限速/, "rate_limit_per_second", "security"],
+    [/客户端过滤策略/, "client_filtering_rules", "clients"],
+    [/客户端策略组/, "client_policy_groups", "clients"],
+    [/允许客户端/, "allowed_clients", "clients"],
+    [/拒绝客户端/, "blocked_clients", "clients"],
+    [/每客户端限速/, "rate_limit_per_second", "diagnostics"],
     [/监控接口.*地址/, "monitoring_api_listen_host", "settings"],
     [/监控接口.*端口/, "monitoring_api_port", "settings"],
-    [/缓存.*TTL/, "dns_cache_min_ttl", "settings"],
-    [/缓存大小/, "dns_cache_size", "settings"],
+    [/缓存.*TTL/, "dns_cache_min_ttl", "dns"],
+    [/缓存大小/, "dns_cache_size", "dns"],
     [/自恢复检查间隔/, "runtime_watchdog_interval_seconds", "settings"],
     [/拦截响应 TTL/, "blocking_response_ttl", "dns"],
-    [/DNS 重写/, "dns_rewrites", "custom"],
-    [/过滤器/, "filters_body", "filters"],
+    [/DNS 重写/, "dns_rewrites", "filtering"],
+    [/过滤器/, "filters_body", "filtering"],
   ];
   const matched = mappings.find(([pattern]) => pattern.test(message));
   return matched ? { fieldId: matched[1], view: matched[2] } : null;

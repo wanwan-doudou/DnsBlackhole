@@ -25,11 +25,11 @@ Windows、macOS 或 Linux 主机只要长期在线、允许局域网访问并被
 ### Windows / macOS 桌面版
 
 1. 打开 [最新 Release](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest)。
-2. Windows 下载 `DnsBlackhole_<版本>_x64-setup.exe`；需要企业部署时可使用 MSI。
+2. Windows 可下载 `DnsBlackhole_<版本>_x64_en-US.msi`（Windows 原生安装包，避免第三方 NSIS 插件误报，适合日常安装与企业部署）或 `DnsBlackhole_<版本>_x64-setup.exe`（NSIS 安装包，支持应用内自动更新）。
 3. macOS 下载 Universal DMG，将应用拖入“应用程序”。
-4. 启动应用并安装后台 DNS 服务。
-5. 在“DNS 黑名单”更新已启用的远程清单。
-6. 在“设置”中接管本机 DNS。
+4. 启动应用并安装后台 DNS 服务；服务状态与保护健康度会在首页四步闭环和系统托盘中实时同步。
+5. 在“过滤与重写”中更新已启用的远程清单，或从精选目录一键添加过滤清单与加密上游。
+6. 在“概览”或“设置与关于”中一键接管本机 DNS（Windows 与 macOS 均支持带备份与回滚的事务化接管与恢复），也可使用“诊断与安全”或 `Ctrl/Cmd+K` 命令面板对任意域名执行全链路解析诊断。
 
 Windows 和 macOS 桌面版也能为局域网设备提供 DNS：让后台服务监听局域网地址，按系统要求允许实际 DNS 端口的 UDP/TCP 入站流量，再把路由器或设备的 DNS 指向这台电脑。Windows 当前不会自动创建防火墙规则。若电脑本来就常年在线，可以直接承担局域网 DNS；NAS、小主机或服务器场景通常更适合 Linux 容器或 Server DEB。
 
@@ -176,18 +176,19 @@ Bootstrap DNS 只接受 IP 或 `IP:端口`，避免解析上游主机名时形�
 
 ### 过滤与重写
 
-- 管理远程过滤清单，并在更新失败时保留上一份有效缓存。
+- 管理远程过滤清单，提供内置精选过滤清单与加密上游目录，更新失败时保留上一份有效缓存。
 - 支持本地黑名单、allowlist、`important`、`badfilter`、DNS 类型限制和 `denyallow`。
-- 支持 A、AAAA、CNAME、TXT、MX、SRV、PTR 和 RCODE 类型的 DNS 重写。
+- 支持 A、AAAA、CNAME、TXT、MX、SRV、PTR 和 RCODE 类型的 DNS 重写，桌面端提供表格与文本双视图无损编辑。
 - 支持零地址、NXDOMAIN、REFUSED 和自定义 IP 拦截响应。
 - 可选把系统 hosts 文件并入重写表。
 - 规则和重写保存后热更新，不需要重启 DNS 服务。
 
-### 查询与客户端
+### 查询、客户端与诊断
 
-- 查询日志支持筛选、排序、稳定游标分页、保存视图和导出。
-- 仪表盘提供趋势、拦截率、域名、客户端、过滤器、上游和缓存统计。
-- 支持客户端名称映射、客户端策略组、周期计划和常用服务分类拦截。
+- 查询日志支持筛选、排序、稳定游标分页、保存视图、右侧详情抽屉检查与导出。
+- 仪表盘提供保护健康评分、趋势、拦截率、流量统计、域名、客户端、过滤器、上游和缓存统计。
+- 支持客户端洞察（含本地私有反查）、客户端名称映射、策略组、周期计划和常用服务分类拦截。
+- 支持全链路 DNS 诊断（A/AAAA/CNAME/TXT/MX/SRV/NS/SOA/PTR/HTTPS/SVCB），逐阶段展示规则命中、重写、缓存与上游结果。
 - 支持允许/拒绝客户端列表、每客户端限速和客户端 IP 匿名化。
 - 查询日志、统计数据库和过滤器缓存可迁移到自定义目录。
 
@@ -246,7 +247,8 @@ dig @127.0.0.1 -p 53 example.com
 
 ## 本地开发
 
-需要 Node.js、pnpm、Rust 工具链和 Tauri 2 对应的系统依赖。
+使用 `.node-version` 指定的 Node.js LTS、`package.json` 指定的 pnpm 和
+`rust-toolchain.toml` 指定的 Rust 工具链，并安装 Tauri 2 对应的系统依赖。
 
 ```bash
 pnpm install
@@ -258,6 +260,9 @@ pnpm tauri:dev
 ```bash
 pnpm test
 pnpm build
+python scripts/check-i18n.py
+python scripts/check-controls.py
+python scripts/check-api-parity.py
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 ```

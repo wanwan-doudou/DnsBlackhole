@@ -1,0 +1,219 @@
+/* ==========================================================================
+   DnsBlackhole 2.0 语义化设计令牌系统
+   --------------------------------------------------------------------------
+   基于清透翡翠绿品牌盾牌与桌面 Operate 模式的克制层次：
+   - 表面清晰分层：画布 / 侧边栏 / 主表面 / 抬升表面 / 控件表面
+   - 严格语义配色：翡翠绿主色 + 琥珀警告 + 珊瑚红拦截/危险 + 石板蓝信息
+   - 支持三态主题：跟随系统（无 data-theme）、浅色（light）、深色（dark）
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* 字体体系 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular,
+    Menlo, Consolas, monospace;
+
+  /* 空间与圆角 */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 14px;
+  --radius-pill: 9999px;
+
+  --sidebar-width: 232px;
+  --sidebar-collapsed-width: 68px;
+  --control-height: 36px;
+
+  /* 表面层级（浅色：温润微冷纸白 + 柔和侧栏 + 纯净主卡片） */
+  --bg-canvas: #f5f7f9;
+  --bg-sidebar: #edf1f4;
+  --bg-surface: #ffffff;
+  --bg-surface-subtle: #f8fafb;
+  --bg-surface-hover: #f0f4f7;
+  --bg-surface-active: #e6edf2;
+  --bg-control: #ffffff;
+  --bg-overlay: rgba(15, 23, 30, 0.36);
+
+  /* 边框层次 */
+  --border-subtle: #e5ebf0;
+  --border-default: #d5dfe7;
+  --border-strong: #bac7d3;
+
+  /* 文本层次（全部满足 ≥4.5:1 对比度） */
+  --text-primary: #131c24;
+  --text-secondary: #4a5a68;
+  --text-muted: #647584;
+  --text-on-accent: #ffffff;
+
+  /* 品牌强调色（翡翠绿，呼应盾牌图标） */
+  --accent: #0d9668;
+  --accent-hover: #0a7f58;
+  --accent-active: #086b4a;
+  --accent-soft: #e6f7f0;
+  --accent-soft-hover: #d3f1e5;
+  --accent-border: #a7e3cc;
+  --accent-text: #096c4b;
+
+  /* 语义状态色 */
+  --success: #0d9668;
+  --success-soft: #e6f7f0;
+  --success-border: #a7e3cc;
+  --success-text: #096c4b;
+
+  --warning: #c87b08;
+  --warning-soft: #fef6e6;
+  --warning-border: #f3d298;
+  --warning-text: #8c5303;
+
+  --danger: #cf3434;
+  --danger-hover: #b62828;
+  --danger-soft: #fdeeee;
+  --danger-border: #f3bcbc;
+  --danger-text: #9d2222;
+
+  --info: #2563eb;
+  --info-soft: #eef4ff;
+  --info-border: #bfd6fe;
+  --info-text: #1d4ed8;
+
+  /* 图表系列色 */
+  --chart-queries: #0d9668;
+  --chart-blocked: #cf3434;
+  --chart-traffic: #2563eb;
+  --chart-grid: #e4ebf1;
+
+  /* 浮层阴影（只用于弹窗、下拉、抽屉、命令面板和浮动保存条） */
+  --shadow-popover: 0 10px 28px -6px rgba(16, 28, 38, 0.12), 0 2px 6px rgba(16, 28, 38, 0.06);
+  --shadow-dialog: 0 20px 48px -12px rgba(16, 28, 38, 0.22), 0 4px 12px rgba(16, 28, 38, 0.08);
+  --focus-ring: 0 0 0 3px rgba(13, 150, 104, 0.26);
+
+  /* 动效节奏 */
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --duration-fast: 140ms;
+  --duration-base: 200ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --bg-canvas: #0f1419;
+    --bg-sidebar: #131a20;
+    --bg-surface: #172028;
+    --bg-surface-subtle: #1b252e;
+    --bg-surface-hover: #212d38;
+    --bg-surface-active: #273643;
+    --bg-control: #131b22;
+    --bg-overlay: rgba(4, 8, 12, 0.62);
+
+    --border-subtle: #222e38;
+    --border-default: #2d3c49;
+    --border-strong: #3f5263;
+
+    --text-primary: #ecf2f6;
+    --text-secondary: #a5b6c4;
+    --text-muted: #8496a6;
+    --text-on-accent: #072219;
+
+    --accent: #2dd49a;
+    --accent-hover: #47dfaa;
+    --accent-active: #1ec188;
+    --accent-soft: rgba(45, 212, 154, 0.13);
+    --accent-soft-hover: rgba(45, 212, 154, 0.2);
+    --accent-border: rgba(45, 212, 154, 0.34);
+    --accent-text: #5ee6b5;
+
+    --success: #2dd49a;
+    --success-soft: rgba(45, 212, 154, 0.13);
+    --success-border: rgba(45, 212, 154, 0.32);
+    --success-text: #5ee6b5;
+
+    --warning: #f0ae44;
+    --warning-soft: rgba(240, 174, 68, 0.14);
+    --warning-border: rgba(240, 174, 68, 0.34);
+    --warning-text: #f7c774;
+
+    --danger: #f06a6a;
+    --danger-hover: #f58484;
+    --danger-soft: rgba(240, 106, 106, 0.14);
+    --danger-border: rgba(240, 106, 106, 0.34);
+    --danger-text: #f89999;
+
+    --info: #629cf8;
+    --info-soft: rgba(98, 156, 248, 0.14);
+    --info-border: rgba(98, 156, 248, 0.34);
+    --info-text: #92bcfb;
+
+    --chart-queries: #2dd49a;
+    --chart-blocked: #f06a6a;
+    --chart-traffic: #629cf8;
+    --chart-grid: #23303b;
+
+    --shadow-popover: 0 12px 32px -4px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+    --shadow-dialog: 0 24px 56px -12px rgba(0, 0, 0, 0.65), 0 4px 16px rgba(0, 0, 0, 0.4);
+    --focus-ring: 0 0 0 3px rgba(45, 212, 154, 0.28);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #0f1419;
+  --bg-sidebar: #131a20;
+  --bg-surface: #172028;
+  --bg-surface-subtle: #1b252e;
+  --bg-surface-hover: #212d38;
+  --bg-surface-active: #273643;
+  --bg-control: #131b22;
+  --bg-overlay: rgba(4, 8, 12, 0.62);
+
+  --border-subtle: #222e38;
+  --border-default: #2d3c49;
+  --border-strong: #3f5263;
+
+  --text-primary: #ecf2f6;
+  --text-secondary: #a5b6c4;
+  --text-muted: #8496a6;
+  --text-on-accent: #072219;
+
+  --accent: #2dd49a;
+  --accent-hover: #47dfaa;
+  --accent-active: #1ec188;
+  --accent-soft: rgba(45, 212, 154, 0.13);
+  --accent-soft-hover: rgba(45, 212, 154, 0.2);
+  --accent-border: rgba(45, 212, 154, 0.34);
+  --accent-text: #5ee6b5;
+
+  --success: #2dd49a;
+  --success-soft: rgba(45, 212, 154, 0.13);
+  --success-border: rgba(45, 212, 154, 0.32);
+  --success-text: #5ee6b5;
+
+  --warning: #f0ae44;
+  --warning-soft: rgba(240, 174, 68, 0.14);
+  --warning-border: rgba(240, 174, 68, 0.34);
+  --warning-text: #f7c774;
+
+  --danger: #f06a6a;
+  --danger-hover: #f58484;
+  --danger-soft: rgba(240, 106, 106, 0.14);
+  --danger-border: rgba(240, 106, 106, 0.34);
+  --danger-text: #f89999;
+
+  --info: #629cf8;
+  --info-soft: rgba(98, 156, 248, 0.14);
+  --info-border: rgba(98, 156, 248, 0.34);
+  --info-text: #92bcfb;
+
+  --chart-queries: #2dd49a;
+  --chart-blocked: #f06a6a;
+  --chart-traffic: #629cf8;
+  --chart-grid: #23303b;
+
+  --shadow-popover: 0 12px 32px -4px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-dialog: 0 24px 56px -12px rgba(0, 0, 0, 0.65), 0 4px 16px rgba(0, 0, 0, 0.4);
+  --focus-ring: 0 0 0 3px rgba(45, 212, 154, 0.28);
+}

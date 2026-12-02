@@ -31,6 +31,7 @@ use super::{
         summarize_response, truncate_response_for_udp, udp_payload_size,
     },
     rules::DnsRewriteAction,
+    server::QueryWriteMessage,
     stats::{
         DnsStats, DnsTransport, ResponseProtectionKind, TrafficTotals, current_second,
         record_access_denied, record_blocked_query, record_error, record_forwarded,
@@ -96,7 +97,7 @@ pub(crate) struct DnsWorkerContext {
     pub(crate) dns_cache: Option<Arc<DnsCacheStore>>,
     pub(crate) dns_cache_config: Option<DnsCacheConfig>,
     pub(crate) pending_queries: Arc<PendingQueries>,
-    pub(crate) persistence_sender: Option<mpsc::SyncSender<QueryPersistenceEntry>>,
+    pub(crate) persistence_sender: Option<mpsc::SyncSender<QueryWriteMessage>>,
     pub(crate) query_log_enabled: bool,
     pub(crate) statistics_enabled: bool,
     pub(crate) anonymize_client_ip: bool,
@@ -142,9 +143,9 @@ struct QueryLogMetadata<'a> {
     upstream_traffic: Arc<UpstreamTraffic>,
 }
 
-struct ResponseProtectionBlock {
+pub(super) struct ResponseProtectionBlock {
     kind: ResponseProtectionKind,
-    rule_match: super::rules::BlockMatch,
+    pub(super) rule_match: super::rules::BlockMatch,
 }
 
 impl<'a> QueryLogMetadata<'a> {
@@ -322,8 +323,12 @@ fn handle_dns_query(context: &DnsWorkerContext, work_item: DnsWorkItem) {
         }
     };
     let question = &parsed_query.question;
-    let log_metadata =
-        QueryLogMetadata::new(question, response_target, processing_started, query.len() as u64);
+    let log_metadata = QueryLogMetadata::new(
+        question,
+        response_target,
+        processing_started,
+        query.len() as u64,
+    );
 
     // 整包读取当前过滤状态，一次查询内保持一致；规则热替换只影响后续查询
     let filter = current_filter_runtime(&context.filter_runtime);
@@ -662,14 +667,7 @@ fn handle_dns_query(context: &DnsWorkerContext, work_item: DnsWorkItem) {
             .select(&question.domain, client_addr.ip())
     });
     let route_key = routed_upstream.as_deref().map(RouteUpstreamPool::key);
-    let cache_scope = if client_filtering_enabled {
-        route_key.map(str::to_string)
-    } else {
-        Some(match route_key {
-            Some(route) => format!("{route}:filter-bypass"),
-            None => "filter-bypass".to_string(),
-        })
-    };
+    let cache_scope = cache_scope(route_key, client_filtering_enabled);
     let cache_key =
         QueryCacheKey::from_query(&parsed_query).map(|key| key.with_route(cache_scope.as_deref()));
     if let Some(cache_key) = cache_key.as_ref()
@@ -905,11 +903,25 @@ fn handle_dns_query(context: &DnsWorkerContext, work_item: DnsWorkItem) {
     }
 }
 
+pub(super) fn cache_scope(
+    route_key: Option<&str>,
+    client_filtering_enabled: bool,
+) -> Option<String> {
+    if client_filtering_enabled {
+        route_key.map(str::to_string)
+    } else {
+        Some(match route_key {
+            Some(route) => format!("{route}:filter-bypass"),
+            None => "filter-bypass".to_string(),
+        })
+    }
+}
+
 fn protection_is_paused(deadline: &AtomicU64) -> bool {
     deadline.load(Ordering::Acquire) > current_second()
 }
 
-fn response_protection_block(
+pub(super) fn response_protection_block(
     filter: &FilterRuntime,
     question: &Question,
     response: &[u8],
@@ -1250,7 +1262,7 @@ fn deliver_pending_follower(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn forward_query_with_fallback(
+pub(super) fn forward_query_with_fallback(
     query: &[u8],
     upstream_servers: &[RuntimeUpstream],
     fallback_upstream_servers: &[RuntimeUpstream],
@@ -1400,17 +1412,14 @@ pub(crate) fn prepare_forwarded_response(response: &[u8], query: &[u8]) -> Vec<u
 /// 把后台缓存刷新打出去的上游字节送进统计。队列满时直接丢弃：
 /// 流量是可累加的近似量，为它挤占客户端查询的持久化名额并不划算。
 fn report_background_traffic(
-    sender: Option<&mpsc::SyncSender<QueryPersistenceEntry>>,
+    sender: &mpsc::SyncSender<QueryWriteMessage>,
     traffic: &UpstreamTraffic,
 ) {
-    let Some(sender) = sender else {
-        return;
-    };
     let (upstream_bytes_out, upstream_bytes_in) = traffic.snapshot();
     if upstream_bytes_out == 0 && upstream_bytes_in == 0 {
         return;
     }
-    let _ = sender.try_send(QueryPersistenceEntry {
+    let _ = sender.try_send(QueryWriteMessage::Event(QueryPersistenceEntry {
         entry: QueryLogEntry::background_traffic(TrafficTotals {
             upstream_bytes_out,
             upstream_bytes_in,
@@ -1420,7 +1429,7 @@ fn report_background_traffic(
         persist_log: false,
         persist_statistics: true,
         traffic_only: true,
-    });
+    }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1437,7 +1446,7 @@ fn refresh_cache_async(
     dns_cache_config: Option<DnsCacheConfig>,
     filter_runtime: SharedFilterRuntime,
     filtering_active: bool,
-    traffic_sender: Option<mpsc::SyncSender<QueryPersistenceEntry>>,
+    traffic_sender: Option<mpsc::SyncSender<QueryWriteMessage>>,
 ) {
     let Some(cache) = dns_cache else {
         return;
@@ -1473,7 +1482,19 @@ fn refresh_cache_async(
             &stats,
             &refresh_traffic,
         );
-        report_background_traffic(traffic_sender.as_ref(), &refresh_traffic);
+        if let Some(sender) = traffic_sender.as_ref() {
+            report_background_traffic(sender, &refresh_traffic);
+        } else if let Ok(mut stats) = stats.lock() {
+            let (upstream_bytes_out, upstream_bytes_in) = refresh_traffic.snapshot();
+            stats.add_packet_bytes(
+                TrafficTotals {
+                    upstream_bytes_out,
+                    upstream_bytes_in,
+                    ..Default::default()
+                },
+                None,
+            );
+        }
         match forwarded {
             Ok(forwarded) => {
                 let blocked = filtering_active
@@ -1690,16 +1711,6 @@ fn queue_query_log_with_match(
     response: Option<&[u8]>,
     rule_match: Option<&super::rules::BlockMatch>,
 ) {
-    let Some(sender) = &context.persistence_sender else {
-        return;
-    };
-    let persist_log = context.query_log_enabled && !filter.log_ignore.contains(metadata.domain);
-    let persist_statistics =
-        context.statistics_enabled && !filter.statistics_ignore.contains(metadata.domain);
-    if !persist_log && !persist_statistics {
-        return;
-    }
-
     // 只有真的发回了客户端才算下行：发送失败的调用点传 None，那些字节没上过网。
     let client_bytes_out = response.map_or(0, |bytes| bytes.len() as u64);
     let (upstream_bytes_out, upstream_bytes_in) = metadata.upstream_traffic.snapshot();
@@ -1710,6 +1721,28 @@ fn queue_query_log_with_match(
     } else {
         0
     };
+
+    let traffic = TrafficTotals {
+        client_bytes_in: metadata.query_bytes,
+        client_bytes_out,
+        upstream_bytes_out,
+        upstream_bytes_in,
+        cache_saved_bytes,
+    };
+    if context.detailed_runtime_stats
+        && let Ok(mut stats) = context.stats.lock()
+    {
+        stats.add_packet_bytes(traffic, Some((metadata.domain, client_addr.ip())));
+    }
+    let Some(sender) = &context.persistence_sender else {
+        return;
+    };
+    let persist_log = context.query_log_enabled && !filter.log_ignore.contains(metadata.domain);
+    let persist_statistics =
+        context.statistics_enabled && !filter.statistics_ignore.contains(metadata.domain);
+    if !persist_log && !persist_statistics {
+        return;
+    }
 
     let entry = QueryLogEntry {
         domain: metadata.domain.to_string(),
@@ -1731,13 +1764,7 @@ fn queue_query_log_with_match(
         rule_type: rule_match.map(|matched| matched.rule_type.clone()),
         important_overrode: rule_match.is_some_and(|matched| matched.important_overrode),
         allowlist_rule: rule_match.and_then(|matched| matched.allowlist_rule.clone()),
-        traffic: TrafficTotals {
-            client_bytes_in: metadata.query_bytes,
-            client_bytes_out,
-            upstream_bytes_out,
-            upstream_bytes_in,
-            cache_saved_bytes,
-        },
+        traffic,
     };
 
     let message = QueryPersistenceEntry {
@@ -1747,7 +1774,7 @@ fn queue_query_log_with_match(
         persist_statistics,
         traffic_only: false,
     };
-    match sender.try_send(message) {
+    match sender.try_send(QueryWriteMessage::Event(message)) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(_)) => {
             record_persistence_queue_drop(

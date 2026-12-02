@@ -30,6 +30,7 @@ use super::{
 };
 
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
+pub(super) const SERVICE_LOG_FILE: &str = "service.log";
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -60,20 +61,22 @@ fn run_service() -> Result<(), String> {
     let status_handle = service_control_handler::register(WINDOWS_SERVICE_NAME, event_handler)
         .map_err(|error| format!("注册 Windows 服务控制处理器失败：{error}"))?;
 
-    let result = run_service_body(&stop_requested, &status_handle);
-    let exit_code = if result.is_ok() {
-        ServiceExitCode::Win32(0)
-    } else {
-        ServiceExitCode::Win32(1)
+    let exit_code = match run_service_body(&stop_requested, &status_handle) {
+        Ok(()) => ServiceExitCode::Win32(0),
+        Err(error) => {
+            // 安装进程看到 Stopped 就会读取日志，须先写入本次失败原因。
+            write_service_log(&error);
+            ServiceExitCode::Win32(1)
+        }
     };
-    let status_result = status_handle.set_service_status(service_status(
-        ServiceState::Stopped,
-        ServiceControlAccept::empty(),
-        exit_code,
-        Duration::default(),
-    ));
-    result?;
-    status_result.map_err(|error| format!("报告 Windows 服务停止状态失败：{error}"))
+    status_handle
+        .set_service_status(service_status(
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            exit_code,
+            Duration::default(),
+        ))
+        .map_err(|error| format!("报告 Windows 服务停止状态失败：{error}"))
 }
 
 fn run_service_body(
@@ -120,7 +123,7 @@ fn run_service_body(
     }
     start_maintenance_tasks(&state);
     // IPC 监听器必须先于 Running 状态就绪，避免 GUI 在两步之间误判服务损坏。
-    let listener = WindowsPipeListener::bind()?;
+    let listener = WindowsPipeListener::bind(true)?;
     status_handle
         .set_service_status(service_status(
             ServiceState::Running,
@@ -199,7 +202,7 @@ fn run_service_loop(
         }
 
         // 在处理当前连接前创建下一实例，缩短并发客户端等待新管道的窗口。
-        listener = WindowsPipeListener::bind()?;
+        listener = WindowsPipeListener::bind(false)?;
 
         let state = Arc::clone(&state);
         let restart_requested = Arc::clone(&restart_requested);
@@ -245,7 +248,7 @@ pub(super) fn write_service_log(message: &str) {
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(data_dir.join("service.log"))
+        .open(data_dir.join(SERVICE_LOG_FILE))
     {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

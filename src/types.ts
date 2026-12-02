@@ -1,14 +1,27 @@
 export type ViewName =
-  | "dashboard"
+  | "overview"
+  | "logs"
+  | "clients"
+  | "filtering"
   | "dns"
-  | "security"
   | "diagnostics"
+  | "settings";
+
+/** 兼容旧版视图名和托盘/外部跳转参数映射。 */
+export type LegacyViewName =
+  | "dashboard"
+  | "traffic"
+  | "security"
   | "filters"
   | "custom"
-  | "logs"
-  | "traffic"
-  | "about"
-  | "settings";
+  | "about";
+
+export type NavigableView = ViewName | LegacyViewName;
+
+export type FilteringTab = "blocklists" | "rules" | "rewrites";
+export type DiagnosticsTab = "trace" | "security";
+export type SettingsTab = "general" | "about";
+
 export type QueryLogFilter = "all" | "processed" | "blocked" | "failed";
 export type QueryLogSourceFilter =
   | "all"
@@ -45,6 +58,35 @@ export type MacosServiceStatus = {
   expectedVersion: string;
   serviceVersion: string | null;
   needsRepair: boolean;
+};
+
+export type MacosSystemDnsServiceStatus = {
+  serviceId: string;
+  name: string;
+  device: string | null;
+  servers: string[] | null;
+  backedUp: boolean;
+  inEffect: boolean;
+  usesLocalDns: boolean;
+  conflict: boolean;
+};
+
+export type MacosSystemDnsBackupService = {
+  serviceId: string;
+  name: string;
+  servers: string[] | null;
+};
+
+export type MacosSystemDnsStatus = {
+  supported: boolean;
+  managed: boolean;
+  inEffect: boolean;
+  conflict: boolean;
+  recoveryPending: boolean;
+  message: string;
+  services: string[];
+  activeServices: MacosSystemDnsServiceStatus[];
+  backupServices: MacosSystemDnsBackupService[];
 };
 
 export type WindowsServiceState =
@@ -93,8 +135,6 @@ export type WindowsSystemDnsBackupAdapter = {
   ipv6Servers: string[] | null;
 };
 
-/// Linux 系统 DNS 由 root 服务事务管理：`desired` 是用户的接管意图，
-/// `effective` 是当前实际接管，`pending` 表示上次事务未完成，`conflict` 表示接管后被外部修改。
 export type LinuxSystemDnsStatus = {
   supported: boolean;
   desired: boolean;
@@ -106,12 +146,64 @@ export type LinuxSystemDnsStatus = {
   resolvedActive: boolean;
 };
 
-export type WindowsSystemDnsFallback = "automatic" | "dns114" | "google" | "custom";
+export type SystemDnsFallback = "automatic" | "dns114" | "google" | "custom";
+export type WindowsSystemDnsFallback = SystemDnsFallback;
 
 export type WindowsSystemDnsFallbackSelection = {
-  preset: WindowsSystemDnsFallback;
+  preset: SystemDnsFallback;
   ipv4Servers?: string[];
   ipv6Servers?: string[];
+};
+
+export type NetworkInterfaceSummary = {
+  name: string;
+  ipv4: string[];
+  ipv6: string[];
+  is_loopback: boolean;
+  is_active: boolean;
+};
+
+export type PlatformCapabilities = {
+  background_service: boolean;
+  system_dns: boolean;
+  autostart: boolean;
+  storage_migration: boolean;
+  updater: boolean;
+  web_auth: boolean;
+};
+
+export type PlatformInfo = {
+  os: "windows" | "macos" | "linux" | "other";
+  arch: string;
+  app_version: string;
+  runtime_kind: "desktop" | "web_admin";
+  lan_ipv4: string[];
+  lan_ipv6: string[];
+  interfaces: NetworkInterfaceSummary[];
+  capabilities: PlatformCapabilities;
+};
+
+export type ProtectionHealth = {
+  observed_at: number;
+  service_installed: boolean;
+  service_running: boolean;
+  service_ready: boolean;
+  service_needs_repair: boolean;
+  service_requires_approval: boolean;
+  service_version: string | null;
+  expected_version: string;
+  dns_running: boolean;
+  protection_paused: boolean;
+  protection_paused_until: number | null;
+  filters_enabled: boolean;
+  active_block_rules: number;
+  active_allow_rules: number;
+  listen_addr: string;
+  system_dns_supported: boolean;
+  system_dns_managed: boolean;
+  system_dns_in_effect: boolean;
+  system_dns_conflict: boolean;
+  last_error: string | null;
 };
 
 export type FilterSubscription = {
@@ -223,7 +315,6 @@ export type TrafficBucket = {
   bytes?: number;
 };
 
-/// DNS 报文字节量。统计报文本身的长度，不含 TLS 与 HTTP 封装开销。
 export type TrafficTotals = {
   client_bytes_in: number;
   client_bytes_out: number;
@@ -414,6 +505,99 @@ export type DnsDiagnosticReport = {
   upstreams: UpstreamDiagnosticResult[];
 };
 
+export type DiagnosticStepStatus = "pass" | "match" | "skip" | "block" | "warn" | "error";
+
+export type DiagnosticStep = {
+  stage: string;
+  title: string;
+  status: DiagnosticStepStatus;
+  detail: string;
+  duration_ms: number | null;
+};
+
+export type EnhancedDnsDiagnosticReport = {
+  domain: string;
+  normalized_domain: string;
+  query_type: string;
+  mode: "preview" | "resolve";
+  client_ip: string | null;
+  client_policy: "filter" | "bypass";
+  client_policy_source: string | null;
+  final_status:
+    | "allowed"
+    | "blocked"
+    | "bypassed"
+    | "rewrite"
+    | "paused"
+    | "stopped"
+    | "cached"
+    | "refused"
+    | "failed";
+  final_detail: string;
+  matched_rule: string | null;
+  rule_source: string | null;
+  rule_type: string | null;
+  allowlist_rule: string | null;
+  important_overrode: boolean;
+  route_source: "global" | "domain_rule" | "client_rule" | "local";
+  route_rule: string | null;
+  selected_upstreams: string[];
+  cache_status: "hit" | "stale" | "miss" | "bypassed" | "disabled";
+  cache_ttl_remaining: number | null;
+  steps: DiagnosticStep[];
+  answers: QueryLogResponseAnswer[];
+  response_code: number | null;
+  authenticated_data: boolean;
+  upstreams: UpstreamDiagnosticResult[];
+};
+
+export type ClientInsightItem = {
+  client_ip: string;
+  display_name: string;
+  name_source: "manual" | "ptr" | "anonymized" | "ip";
+  queries: number;
+  blocked: number;
+  client_bytes: string;
+  upstream_bytes: string;
+  cache_saved_bytes: string;
+  policy_profile: string;
+  policy_source: string | null;
+  policy_scheduled: boolean;
+  access_status: "allowed" | "denied" | "default";
+};
+
+export type ClientInsightsResponse = {
+  window_hours: number;
+  total_clients: number;
+  anonymized: boolean;
+  clients: ClientInsightItem[];
+};
+
+export type FilterPresetItem = {
+  id: string;
+  name: string;
+  category: "ads" | "security" | "privacy" | "regional" | "family";
+  url: string;
+  homepage: string;
+  description: string;
+  recommended: boolean;
+};
+
+export type UpstreamPresetItem = {
+  id: string;
+  name: string;
+  protocol: "doh" | "dot" | "doq" | "udp";
+  address: string;
+  bootstrap: string[];
+  region: "cn" | "global";
+  privacy_note: string;
+};
+
+export type PresetCatalog = {
+  filters: FilterPresetItem[];
+  upstreams: UpstreamPresetItem[];
+};
+
 export type RuleLineDiagnostic = {
   line: number;
   severity: "warning" | "error";
@@ -464,16 +648,6 @@ export type StorageTargetInfo = {
   total_bytes: number;
 };
 
-export type RefreshOptions = {
-  auto?: boolean;
-  button?: HTMLButtonElement;
-};
-
-export type RenderStatusOptions = {
-  renderDashboard?: boolean;
-  renderTraffic?: boolean;
-};
-
 export type HistoryPoint = {
   index: number;
   value: number;
@@ -485,8 +659,21 @@ export type ChartPoint = HistoryPoint & {
   y: number;
 };
 
-/// Web 管理认证的首屏状态。仅 Web 模式使用：桌面版不引入登录。
 export type WebAuthState = {
   passwordConfigured: boolean;
   authenticated: boolean;
+};
+
+export type ToastMessage = {
+  id: string;
+  text: string;
+  tone: "info" | "success" | "warning" | "error";
+};
+
+export type ConfirmDialogRequest = {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  cancelLabel?: string;
+  danger?: boolean;
 };

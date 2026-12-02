@@ -11,12 +11,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-#[cfg(target_os = "linux")]
-use crate::config_transfer;
 #[cfg(unix)]
 use crate::service_core::spawn_initial_runtime;
+#[cfg(target_os = "linux")]
+use crate::{config::AppConfig, config_transfer};
 use crate::{
-    config::AppConfig,
     database::Database,
     service_core::{
         AppState, apply_query_log_rule_blocking, clear_dns_cache_blocking,
@@ -64,12 +63,12 @@ struct QueryLogsParams {
 
 #[derive(Debug, Deserialize)]
 struct ConfigParams {
-    config: AppConfig,
+    config: crate::config::ConfigFields,
 }
 
 #[derive(Debug, Deserialize)]
 struct UpdateFiltersParams {
-    config: AppConfig,
+    config: crate::config::ConfigFields,
     /// 为空表示更新全部启用的清单，兼容旧版调用方。
     #[serde(default)]
     filter_ids: Option<Vec<String>>,
@@ -210,6 +209,27 @@ where
             Err(error) if connection_closed(&error) => return Ok(false),
             Err(error) => return Err(error),
         };
+        #[cfg(target_os = "macos")]
+        if request.method == "begin_macos_service_uninstall" {
+            // 独立连接持有运行锁直至 GUI 完成注销。断线或 socket 超时都会释放锁。
+            let _guard = state
+                .runtime_update_lock
+                .lock()
+                .map_err(|_| "系统 DNS 操作锁已损坏")?;
+            if let Err(error) =
+                super::macos_system_dns::restore_for_uninstall(&state.default_data_dir)
+            {
+                write_error(&mut stream, request.id, error)?;
+            } else {
+                write_result(&mut stream, request.id, &true)?;
+                match stream.read(&mut [0u8; 1]) {
+                    Ok(0) => (),
+                    Ok(_) => return Err("卸载保护连接收到意外数据".into()),
+                    Err(e) => return Err(format!("卸载保护连接已关闭：{e}")),
+                }
+            }
+            return Ok(false);
+        }
         match dispatch_request(&state, &request.method, request.params) {
             Ok((result, should_restart)) => {
                 write_response(
@@ -266,6 +286,51 @@ pub(crate) fn dispatch_request(
     params: Value,
 ) -> Result<(Value, bool), String> {
     let result = match method {
+        #[cfg(target_os = "macos")]
+        "get_macos_system_dns_status"
+        | "take_over_macos_system_dns"
+        | "restore_macos_system_dns"
+        | "restore_macos_system_dns_with_fallback" => {
+            let _runtime = state
+                .runtime_update_lock
+                .lock()
+                .map_err(|_| "系统 DNS 操作锁已损坏")?;
+            if method == "take_over_macos_system_dns" {
+                validate_system_dns_takeover(state)?;
+            }
+            let fallback = if method == "restore_macos_system_dns_with_fallback" {
+                Some(parse_params(params)?)
+            } else {
+                None
+            };
+            to_value(super::macos_system_dns::operate(
+                &state.default_data_dir,
+                method,
+                fallback.as_ref(),
+            )?)?
+        }
+        #[cfg(not(target_os = "macos"))]
+        "get_macos_system_dns_status" => to_value(super::macos_system_dns::MacosSystemDnsStatus {
+            message: "当前平台不支持 macOS 系统 DNS 管理".into(),
+            ..Default::default()
+        })?,
+        #[cfg(not(target_os = "macos"))]
+        "take_over_macos_system_dns"
+        | "restore_macos_system_dns"
+        | "restore_macos_system_dns_with_fallback" => {
+            return Err("当前平台不支持 macOS 系统 DNS 管理".into());
+        }
+        "get_platform_info" => to_value(crate::platform::platform_info(false)?)?,
+        "get_preset_catalog" => to_value(crate::presets::catalog())?,
+        "get_protection_health" => to_value(crate::service_core::protection_health(state)?)?,
+        "get_client_insights" => to_value(crate::service_core::client_insights(
+            state,
+            parse_params(params)?,
+        )?)?,
+        "diagnose_dns" => to_value(crate::service_core::diagnose_dns(
+            state,
+            parse_params(params)?,
+        )?)?,
         "ping" => Value::Null,
         "analyze_custom_rules" => {
             let params: AnalyzeRulesParams = parse_params(params)?;
@@ -305,20 +370,6 @@ pub(crate) fn dispatch_request(
         }
         "save_config" => {
             let params: ConfigParams = parse_params(params)?;
-            #[cfg(windows)]
-            validate_managed_system_dns_config(state, &params.config)?;
-            // Linux 下校验与保存必须在同一个系统 DNS 临界区内完成，
-            // 否则并发接管可能在校验通过后写入与接管要求冲突的配置。
-            #[cfg(target_os = "linux")]
-            let _system_dns_guard = {
-                let guard = linux_system_dns::lock_operations()?;
-                linux_system_dns::validate_managed_config(
-                    &guard,
-                    &state.default_data_dir,
-                    &params.config,
-                )?;
-                guard
-            };
             to_value(save_config_blocking(Arc::clone(state), params.config)?)?
         }
         "get_status" => {
@@ -382,17 +433,7 @@ pub(crate) fn dispatch_request(
             to_value(pause_protection_blocking(state, params.duration_seconds)?)?
         }
         "resume_protection" => to_value(resume_protection_blocking(state)?)?,
-        "stop_dns" => {
-            #[cfg(windows)]
-            ensure_system_dns_not_managed(state)?;
-            #[cfg(target_os = "linux")]
-            let _system_dns_guard = {
-                let guard = linux_system_dns::lock_operations()?;
-                linux_system_dns::ensure_system_dns_not_managed(&guard, &state.default_data_dir)?;
-                guard
-            };
-            to_value(stop_dns_blocking(Arc::clone(state))?)?
-        }
+        "stop_dns" => to_value(stop_dns_blocking(Arc::clone(state))?)?,
         "clear_dns_cache" => to_value(clear_dns_cache_blocking(state)?)?,
         "clear_filter_cache" => to_value(clear_filter_cache_blocking(Arc::clone(state))?)?,
         #[cfg(windows)]
@@ -401,6 +442,10 @@ pub(crate) fn dispatch_request(
         )?)?,
         #[cfg(windows)]
         "take_over_windows_system_dns" => {
+            let _runtime = state
+                .runtime_update_lock
+                .lock()
+                .map_err(|_| "DNS 运行状态更新任务异常".to_string())?;
             validate_system_dns_takeover(state)?;
             to_value(windows_system_dns::take_over_system_dns(
                 &state.default_data_dir,
@@ -468,58 +513,13 @@ pub(crate) fn dispatch_request(
     Ok((result, false))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn validate_system_dns_takeover(state: &AppState) -> Result<(), String> {
     let config = state.current_config()?;
     if !config.enabled || !state.status(false).running {
         return Err("请先启动 DnsBlackhole DNS 服务，再接管系统 DNS".to_string());
     }
-    validate_system_dns_config(&config)
-}
-
-#[cfg(windows)]
-fn validate_managed_system_dns_config(state: &AppState, config: &AppConfig) -> Result<(), String> {
-    if windows_system_dns::system_dns_is_managed(&state.default_data_dir) {
-        if !config.enabled {
-            return Err(
-                "系统 DNS 正由 DnsBlackhole 接管，请先恢复原 DNS，再关闭自动运行".to_string(),
-            );
-        }
-        validate_system_dns_config(config)
-            .map_err(|error| format!("系统 DNS 正由 DnsBlackhole 接管，请先恢复原 DNS。{error}"))?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn ensure_system_dns_not_managed(state: &AppState) -> Result<(), String> {
-    if windows_system_dns::system_dns_is_managed(&state.default_data_dir) {
-        return Err(
-            "系统 DNS 正由 DnsBlackhole 接管，请先在设置中恢复原 DNS，再停止服务".to_string(),
-        );
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn validate_system_dns_config(config: &AppConfig) -> Result<(), String> {
-    use std::net::Ipv4Addr;
-
-    if config.listen_port != 53 {
-        return Err("接管系统 DNS 前，请将 DNS 监听端口设置为 53".to_string());
-    }
-    let listen_host = config
-        .listen_host
-        .trim()
-        .parse::<Ipv4Addr>()
-        .map_err(|_| "接管系统 DNS 前，监听地址必须是 0.0.0.0 或 127.0.0.1".to_string())?;
-    if listen_host != Ipv4Addr::UNSPECIFIED && listen_host != Ipv4Addr::LOCALHOST {
-        return Err("接管系统 DNS 前，监听地址必须是 0.0.0.0 或 127.0.0.1".to_string());
-    }
-    if !config.listen_ipv6 {
-        return Err("接管系统 DNS 前，请启用 IPv6 双栈监听，避免 IPv6 DNS 绕过过滤".to_string());
-    }
-    Ok(())
+    super::validate_system_dns_config(&config)
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, String> {
@@ -621,5 +621,64 @@ mod tests {
         let selected = prepare_linux_bootstrap_config(Some(&missing), true)
             .expect("已有数据库时不应读取引导文件");
         assert!(selected.is_none());
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    #[test]
+    fn protocol_six_serves_legacy_and_new_requests_on_one_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(
+            Default::default(),
+            Arc::new(Database::open_in_memory().unwrap()),
+            dir.path().into(),
+            dir.path().into(),
+        ));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut server, _) = listener.accept().unwrap();
+            assert!(perform_handshake(&mut server).unwrap());
+            handle_requests(server, state).unwrap()
+        });
+        for (id, method, params) in [
+            (
+                1,
+                "hello",
+                serde_json::json!({"protocol_version":6,"app_version":"0.2.7"}),
+            ),
+            (2, "ping", Value::Null),
+            (3, "get_preset_catalog", Value::Null),
+            (4, "get_config", Value::Null),
+        ] {
+            write_message(
+                &mut client,
+                &RpcRequest {
+                    id,
+                    method: method.into(),
+                    params,
+                },
+            )
+            .unwrap();
+            let reply: RpcResponse = read_message(&mut client).unwrap();
+            assert_eq!(reply.id, id);
+            assert!(reply.error.is_none());
+            match id {
+                1 => assert_eq!(reply.result.unwrap()["protocol_version"], 6),
+                3 => assert!(reply.result.unwrap()["filters"].is_array()),
+                4 => assert!(reply.result.unwrap()["listen_port"].is_number()),
+                _ => (),
+            }
+        }
+        client.shutdown(Shutdown::Both).unwrap();
+        assert!(!worker.join().unwrap());
     }
 }

@@ -43,6 +43,14 @@ fn ensure_macos_service_with(probe_attempts: usize) -> Result<MacosServiceStatus
     }
 }
 
+pub(crate) fn macos_service_snapshot() -> MacosServiceStatus {
+    let raw = current_raw_status();
+    let hello = (raw == SMAppServiceStatus::Enabled)
+        .then(ServiceClient::probe)
+        .and_then(Result::ok);
+    status_with_runtime(raw, hello)
+}
+
 pub fn macos_service_install(force: bool) -> Result<MacosServiceStatus, String> {
     cleanup_legacy_launch_agent();
     register_service(force)?;
@@ -57,14 +65,31 @@ pub fn macos_service_uninstall() -> Result<MacosServiceStatus, String> {
     let service = daemon_service();
     let current = unsafe { service.status() };
     if current != SMAppServiceStatus::NotRegistered && current != SMAppServiceStatus::NotFound {
+        let backup_exists = || {
+            super::macos_system_dns::backup_exists(std::path::Path::new(
+                super::daemon::SYSTEM_DATA_DIR,
+            ))
+        };
+        let _guard = if current == SMAppServiceStatus::Enabled {
+            match ServiceClient::lock_macos_uninstall() {
+                Ok(stream) => Some(stream),
+                // 升级前的守护进程没有接管能力，确认磁盘也无恢复记录才可直接注销。
+                Err(e) if e.contains("未知的后台服务方法") && !backup_exists()? => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            if backup_exists()? {
+                return Err("请先批准并启动后台服务以恢复已接管的系统 DNS".into());
+            }
+            None
+        };
         unsafe { service.unregisterAndReturnError() }
             .map_err(|error| service_error("卸载 macOS DNS 后台服务失败", &error))?;
+        if wait_for_service_stopped(&service) == SMAppServiceStatus::Enabled {
+            return Err("卸载 macOS DNS 后台服务超时，服务仍处于启用状态".to_string());
+        }
     }
-    let current = wait_for_service_stopped(&service);
-    if current == SMAppServiceStatus::Enabled {
-        return Err("卸载 macOS DNS 后台服务超时，服务仍处于启用状态".to_string());
-    }
-    Ok(status_from_raw(current))
+    Ok(status_from_raw(unsafe { service.status() }))
 }
 
 pub fn macos_service_open_settings() {

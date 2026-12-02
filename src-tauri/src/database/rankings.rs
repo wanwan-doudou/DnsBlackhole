@@ -448,17 +448,15 @@ fn traffic_rank(
             .query(params![dimension])
             .map_err(|e| format!("读取{label}失败：{e}"))?,
     };
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| format!("读取{label}失败：{e}"))?
-    {
-        let value: String = row
-            .get(0)
-            .map_err(|e| format!("解析{label}失败：{e}"))?;
+    while let Some(row) = rows.next().map_err(|e| format!("读取{label}失败：{e}"))? {
+        let value: String = row.get(0).map_err(|e| format!("解析{label}失败：{e}"))?;
         if value.is_empty() {
             continue;
         }
-        ranking.insert(value, read_u64(row, 1).map_err(|e| format!("解析{label}失败：{e}"))?);
+        ranking.insert(
+            value,
+            read_u64(row, 1).map_err(|e| format!("解析{label}失败：{e}"))?,
+        );
     }
     Ok(ranking)
 }
@@ -475,4 +473,83 @@ pub(super) fn client_traffic_counts(
     since_hour: u64,
 ) -> Result<HashMap<String, u64>, String> {
     traffic_rank(conn, "client", since_hour, "客户端流量排行")
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ClientCounts {
+    pub ip: String,
+    pub queries: u64,
+    pub blocked: u64,
+    pub client_bytes: u64,
+    pub upstream_bytes: u64,
+    pub cache_saved_bytes: u64,
+}
+impl super::Database {
+    pub(crate) fn client_counts_window(
+        &self,
+        hours: u32,
+        permanent: bool,
+        anonymize: bool,
+        limit: usize,
+    ) -> Result<(usize, Vec<ClientCounts>), String> {
+        let conn = self.lock_read()?;
+        if anonymize {
+            conn.create_scalar_function(
+                "client_network",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+                |ctx| Ok(super::anonymize_ip(&ctx.get::<String>(0)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let key = if anonymize {
+            "client_network(value)"
+        } else {
+            "value"
+        };
+        let (table, condition) = if hours == 0 && permanent {
+            ("dashboard_summary_stats", "scope='all' AND ?1=0")
+        } else {
+            ("statistics_hourly", "hour>=?1")
+        };
+        let since = if hours == 0 {
+            0
+        } else {
+            super::unix_now().saturating_sub(u64::from(hours) * 3600) / 3600
+        };
+        let sql=format!("SELECT {key},SUM(queries),SUM(blocked),SUM(client_bytes_in),SUM(client_bytes_out),SUM(upstream_bytes_in),SUM(upstream_bytes_out),SUM(cache_saved_bytes),COUNT(*) OVER ()
+            FROM {table} WHERE dimension='client' AND {condition} GROUP BY 1 ORDER BY SUM(queries) DESC,1 ASC LIMIT ?2");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let records = stmt
+            .query_map(
+                params![
+                    u64_to_db_i64(since, "统计起始小时")?,
+                    i64::try_from(limit.max(1)).map_err(|e| e.to_string())?
+                ],
+                |row| {
+                    Ok((
+                        read_u64(row, 8)?,
+                        ClientCounts {
+                            ip: row.get(0)?,
+                            queries: read_u64(row, 1)?,
+                            blocked: read_u64(row, 2)?,
+                            client_bytes: read_u64(row, 3)? + read_u64(row, 4)?,
+                            upstream_bytes: read_u64(row, 5)? + read_u64(row, 6)?,
+                            cache_saved_bytes: read_u64(row, 7)?,
+                        },
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut total = 0;
+        let mut clients = Vec::new();
+        for row in records {
+            let (count, client) = row.map_err(|e| e.to_string())?;
+            total = usize::try_from(count).map_err(|e| e.to_string())?;
+            if clients.len() < limit {
+                clients.push(client);
+            }
+        }
+        Ok((total, clients))
+    }
 }

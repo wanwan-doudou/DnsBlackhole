@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -19,9 +19,10 @@ use std::{
 use super::{
     BRIDGE_SOCKET_PATH,
     rpc_server::{handle_requests, initialize_state, perform_handshake, start_background_tasks},
+    socket_guard::{ConnectionSlot, prepare_socket},
 };
 
-const SYSTEM_DATA_DIR: &str = "/Library/Application Support/DnsBlackhole";
+pub(super) const SYSTEM_DATA_DIR: &str = "/Library/Application Support/DnsBlackhole";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -35,16 +36,7 @@ pub fn run_daemon() -> Result<(), String> {
     start_background_tasks(&state);
 
     let socket_path = Path::new(BRIDGE_SOCKET_PATH);
-    let socket_dir = socket_path
-        .parent()
-        .ok_or_else(|| "后台服务 IPC 路径缺少父目录".to_string())?;
-    fs::create_dir_all(socket_dir)
-        .map_err(|error| format!("创建后台服务 IPC 目录失败：{error}"))?;
-    fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o755))
-        .map_err(|error| format!("设置后台服务 IPC 目录权限失败：{error}"))?;
-    if socket_path.exists() {
-        fs::remove_file(socket_path).map_err(|error| format!("清理旧 IPC socket 失败：{error}"))?;
-    }
+    prepare_socket(socket_path, 0)?;
 
     let listener = UnixListener::bind(socket_path)
         .map_err(|error| format!("创建后台服务 IPC 失败：{error}"))?;
@@ -55,9 +47,13 @@ pub fn run_daemon() -> Result<(), String> {
         .map_err(|error| format!("设置后台服务 IPC 非阻塞失败：{error}"))?;
 
     let restart_requested = Arc::new(AtomicBool::new(false));
+    let connections = Arc::new(AtomicUsize::new(0));
     while !restart_requested.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                let Some(slot) = ConnectionSlot::acquire(&connections) else {
+                    continue;
+                };
                 let stream = match prepare_accepted_stream(stream) {
                     Ok(stream) => stream,
                     Err(error) => {
@@ -67,10 +63,13 @@ pub fn run_daemon() -> Result<(), String> {
                 };
                 let state = Arc::clone(&state);
                 let restart_requested = Arc::clone(&restart_requested);
-                thread::spawn(move || match handle_macos_client(stream, state) {
-                    Ok(true) => restart_requested.store(true, Ordering::Release),
-                    Ok(false) => {}
-                    Err(error) => eprintln!("{error}"),
+                thread::spawn(move || {
+                    let _slot = slot;
+                    match handle_macos_client(stream, state) {
+                        Ok(true) => restart_requested.store(true, Ordering::Release),
+                        Ok(false) => {}
+                        Err(error) => eprintln!("{error}"),
+                    }
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

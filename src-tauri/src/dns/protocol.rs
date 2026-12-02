@@ -653,6 +653,19 @@ fn format_response_record_value(packet: &[u8], record: &DnsRecordHeader) -> Stri
                 .unwrap_or_else(|| format_hex_value(&data[6..]));
             format!("{priority} {weight} {port} {target}")
         }
+        (TYPE_SVCB | TYPE_HTTPS, _) => {
+            use hickory_net::proto::{
+                rr::{RData, RecordType},
+                serialize::binary::{BinDecoder, Restrict},
+            };
+            RData::read(
+                &mut BinDecoder::new(data),
+                RecordType::from(record.record_type),
+                Restrict::new(data.len() as u16),
+            )
+            .map(|record| record.to_string())
+            .unwrap_or_else(|_| format_hex_value(data))
+        }
         (TYPE_SOA, _) => format_soa_value(packet, record).unwrap_or_else(|| format_hex_value(data)),
         (257, _) if data.len() >= 2 => format_caa_value(data),
         _ => format_hex_value(data),
@@ -1298,4 +1311,21 @@ fn write_u32_at(target: &mut [u8], offset: usize, value: u32) -> Option<()> {
     let bytes = value.to_be_bytes();
     target.get_mut(offset..offset + 4)?.copy_from_slice(&bytes);
     Some(())
+}
+
+#[cfg(test)]
+mod service_binding_tests {
+    use super::*;
+    #[test]
+    fn diagnostic_https_and_svcb_answers_show_service_priority_target_and_port() {
+        for qtype in [TYPE_SVCB, TYPE_HTTPS] {
+            let packet = crate::dns::diagnostics::build_query("svc.example", qtype).unwrap();
+            let q = parse_query(&packet).unwrap().question;
+            let answer = build_record_response(&packet, &q, qtype, &[0, 1, 0, 0, 3, 0, 2, 1, 187]);
+            assert_eq!(
+                summarize_response(&answer).unwrap().answers[0].value,
+                "1 . port=443"
+            );
+        }
+    }
 }

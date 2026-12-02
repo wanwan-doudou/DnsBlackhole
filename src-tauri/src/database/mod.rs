@@ -1,3 +1,22 @@
+#![cfg_attr(
+    all(
+        feature = "desktop",
+        not(feature = "system-service"),
+        any(target_os = "linux", target_os = "macos")
+    ),
+    allow(dead_code)
+)]
+
+mod maintenance;
+mod query_logs;
+mod schema;
+mod statistics;
+use maintenance::wal_path_for_database;
+#[cfg(test)]
+use maintenance::*;
+use query_logs::stored_client_ip;
+use schema::*;
+use statistics::*;
 use std::{
     collections::HashMap,
     fs,
@@ -24,6 +43,7 @@ use crate::{
 };
 
 mod rankings;
+pub(crate) use rankings::ClientCounts;
 
 use rankings::{
     blocklist_hit_counts, client_counts, client_traffic_counts, domain_traffic_counts,
@@ -458,7 +478,7 @@ impl Database {
             return Ok(config);
         }
 
-        let config = config::load(app).unwrap_or_default();
+        let config = config::load(app)?;
         self.save_config(&config)?;
         Ok(config)
     }
@@ -484,9 +504,9 @@ impl Database {
 
         let config = raw
             .map(|value| {
-                let mut config: AppConfig =
-                    serde_json::from_str(&value).map_err(|e| format!("解析数据库配置失败：{e}"))?;
-                config::migrate_legacy_defaults(&mut config);
+                let mut config: AppConfig = config::decode_config(&value)
+                    .map_err(|e| format!("解析数据库配置失败：{e}"))?;
+                config::migrate_config(&mut config, None)?;
                 config.validate()?;
                 Ok::<AppConfig, String>(config)
             })
@@ -506,6 +526,7 @@ impl Database {
         let tx = conn
             .transaction()
             .map_err(|e| format!("创建配置保存事务失败：{e}"))?;
+        check_stored_config_version(&tx)?;
         let previous_statistics_retention = self.statistics_retention_hours.load(Ordering::Relaxed);
         if config.statistics_retention_hours == 0 && previous_statistics_retention != 0 {
             let since_hour =
@@ -592,584 +613,6 @@ impl Database {
         Ok(removed > 0)
     }
 
-    pub fn insert_query_events(&self, entries: &[QueryPersistenceEntry]) -> Result<(), String> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-
-        let timestamp = unix_now();
-        let hourly_stats = aggregate_hourly_stats(entries, timestamp);
-        let mut conn = self.lock()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("创建查询数据批量写入事务失败：{e}"))?;
-        {
-            let mut insert_stmt = tx
-                .prepare(INSERT_QUERY_LOG_SQL)
-                .map_err(|e| format!("准备批量写入查询日志失败：{e}"))?;
-            for entry in entries.iter().filter(|entry| entry.persist_log) {
-                execute_query_log_insert(
-                    &mut insert_stmt,
-                    &entry.entry,
-                    entry.anonymize_client_ip,
-                    timestamp,
-                )?;
-            }
-
-            let mut statistics_stmt = tx
-                .prepare(UPSERT_HOURLY_STAT_SQL)
-                .map_err(|e| format!("准备批量写入小时统计失败：{e}"))?;
-            let mut lifetime_statistics_stmt =
-                (self.statistics_retention_hours.load(Ordering::Relaxed) == 0)
-                    .then(|| {
-                        tx.prepare(UPSERT_LIFETIME_STAT_SQL)
-                            .map_err(|e| format!("准备批量写入永久统计失败：{e}"))
-                    })
-                    .transpose()?;
-            for (key, delta) in hourly_stats {
-                execute_hourly_stat_upsert(&mut statistics_stmt, &key, &delta)?;
-                if let Some(statement) = lifetime_statistics_stmt.as_mut() {
-                    execute_lifetime_stat_upsert(statement, &key, &delta, timestamp)?;
-                }
-            }
-        }
-        tx.commit()
-            .map_err(|e| format!("提交查询数据批量写入失败：{e}"))?;
-        self.maintain_wal_if_due(&conn);
-        Ok(())
-    }
-
-    /// 批量追加安全事件增量；事务保证一个批次全部成功或全部回滚。
-    pub fn append_security_events(&self, events: &[SecurityEvent]) -> Result<(), String> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.lock()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("创建安全事件写入事务失败：{e}"))?;
-        {
-            let mut statement = tx
-                .prepare(UPSERT_SECURITY_EVENT_SQL)
-                .map_err(|e| format!("准备写入安全事件失败：{e}"))?;
-            for event in events {
-                statement
-                    .execute(params![
-                        security_event_type_to_db(event.event_type),
-                        dns_transport_to_db(event.protocol),
-                        event.client_ip,
-                        event.reason,
-                        u64_to_db_i64(event.first_seen_at, "安全事件首次时间")?,
-                        u64_to_db_i64(event.last_seen_at, "安全事件末次时间")?,
-                        u64_to_db_i64(event.count, "安全事件次数")?,
-                    ])
-                    .map_err(|e| format!("写入安全事件失败：{e}"))?;
-            }
-        }
-        tx.commit()
-            .map_err(|e| format!("提交安全事件写入失败：{e}"))?;
-        Ok(())
-    }
-
-    /// 读取最近的安全事件，用于启动后回填内存队列。返回值按 last_seen_at 升序。
-    pub fn recent_security_events(&self, limit: usize) -> Result<Vec<SecurityEvent>, String> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let conn = self.lock()?;
-        let mut statement = conn
-            .prepare(
-                "SELECT event_type, protocol, client_ip, reason, first_seen_at, last_seen_at, count
-                 FROM security_events
-                 ORDER BY last_seen_at DESC, id DESC
-                 LIMIT ?1",
-            )
-            .map_err(|e| format!("准备读取安全事件失败：{e}"))?;
-        let rows = statement
-            .query_map(params![limit as i64], |row| {
-                Ok(SecurityEvent {
-                    event_type: security_event_type_from_db(&row.get::<_, String>(0)?),
-                    protocol: dns_transport_from_db(&row.get::<_, String>(1)?),
-                    client_ip: row.get(2)?,
-                    reason: row.get(3)?,
-                    first_seen_at: read_u64(row, 4)?,
-                    last_seen_at: read_u64(row, 5)?,
-                    count: read_u64(row, 6)?,
-                })
-            })
-            .map_err(|e| format!("读取安全事件失败：{e}"))?;
-        let mut events = Vec::new();
-        for row in rows {
-            events.push(row.map_err(|e| format!("解析安全事件失败：{e}"))?);
-        }
-        events.reverse();
-        Ok(events)
-    }
-
-    pub(crate) fn prune_security_events(&self, since: u64) -> Result<(), String> {
-        self.lock()?
-            .execute(
-                "DELETE FROM security_events WHERE last_seen_at < ?1",
-                params![u64_to_db_i64(since, "安全事件清理时间戳")?],
-            )
-            .map_err(|error| format!("清理安全事件失败：{error}"))?;
-        Ok(())
-    }
-
-    pub fn clear_security_events(&self) -> Result<(), String> {
-        let conn = self.lock()?;
-        conn.execute("DELETE FROM security_events", [])
-            .map_err(|e| format!("清除安全事件失败：{e}"))?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn insert_query_logs(&self, entries: &[(QueryLogEntry, bool)]) -> Result<(), String> {
-        let events = entries
-            .iter()
-            .map(|(entry, anonymize_client_ip)| QueryPersistenceEntry {
-                entry: entry.clone(),
-                anonymize_client_ip: *anonymize_client_ip,
-                persist_log: true,
-                persist_statistics: true,
-            traffic_only: false,
-            })
-            .collect::<Vec<_>>();
-        self.insert_query_events(&events)
-    }
-
-    pub fn prune_expired(
-        &self,
-        query_log_retention_hours: u32,
-        statistics_retention_hours: u32,
-        security_event_retention_hours: u32,
-    ) -> Result<(), String> {
-        let now = unix_now();
-        let query_since_raw = now.saturating_sub(u64::from(query_log_retention_hours) * 3600);
-        let query_since = u64_to_db_i64(query_since_raw, "日志清理时间戳")?;
-        let mut conn = self.lock()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("创建查询数据清理事务失败：{e}"))?;
-        let pruned_logs = tx
-            .execute(
-                "DELETE FROM query_logs WHERE timestamp < ?1",
-                params![query_since],
-            )
-            .map_err(|e| format!("清理查询日志失败：{e}"))?;
-        // 永久累计由 dashboard_summary_stats 精确保留。小时明细只需覆盖配置允许的
-        // 最大有限窗口，这既限制高基数域名按小时持续膨胀，也保证用户之后切换到
-        // 任一合法有限保留期时仍能得到完整结果。
-        let detail_retention_hours = if statistics_retention_hours == 0 {
-            MAX_STATISTICS_RETENTION_HOURS
-        } else {
-            statistics_retention_hours
-        };
-        let statistics_since_raw = now.saturating_sub(u64::from(detail_retention_hours) * 3600);
-        let statistics_since_hour = u64_to_db_i64(statistics_since_raw / 3600, "统计清理小时")?;
-        let traffic_since_hour = u64_to_db_i64(
-            now.saturating_sub(TRAFFIC_RETENTION_HOURS * 3600) / 3600,
-            "趋势清理小时",
-        )?;
-        let total_since_hour = statistics_since_hour.min(traffic_since_hour);
-        let legacy_statistics_since_minute =
-            u64_to_db_i64(statistics_since_raw / 60, "旧统计清理分钟")?;
-        tx.execute(
-            "DELETE FROM statistics_hourly
-             WHERE dimension != 'total' AND hour < ?1",
-            params![statistics_since_hour],
-        )
-        .map_err(|e| format!("清理小时统计失败：{e}"))?;
-        tx.execute(
-            "DELETE FROM statistics_hourly
-             WHERE dimension = 'total' AND hour < ?1",
-            params![total_since_hour],
-        )
-        .map_err(|e| format!("清理趋势统计失败：{e}"))?;
-        // 旧版本分钟统计不再读取，随明细保留窗口逐步清理，避免升级时制造大事务。
-        tx.execute(
-            "DELETE FROM query_log_minute_stats WHERE minute < ?1",
-            params![legacy_statistics_since_minute],
-        )
-        .map_err(|e| format!("清理分钟统计失败：{e}"))?;
-        tx.execute(
-            "DELETE FROM query_log_domain_stats WHERE minute < ?1",
-            params![legacy_statistics_since_minute],
-        )
-        .map_err(|e| format!("清理域名统计失败：{e}"))?;
-        tx.execute(
-            "DELETE FROM query_log_upstream_stats WHERE minute < ?1",
-            params![legacy_statistics_since_minute],
-        )
-        .map_err(|e| format!("清理上游统计失败：{e}"))?;
-        tx.execute(
-            "DELETE FROM query_log_client_stats WHERE minute < ?1",
-            params![legacy_statistics_since_minute],
-        )
-        .map_err(|e| format!("清理客户端统计失败：{e}"))?;
-        tx.execute(
-            "DELETE FROM query_log_blocklist_stats WHERE minute < ?1",
-            params![legacy_statistics_since_minute],
-        )
-        .map_err(|e| format!("清理黑名单统计失败：{e}"))?;
-        let security_since = u64_to_db_i64(
-            now.saturating_sub(u64::from(security_event_retention_hours) * 3600),
-            "安全事件清理时间戳",
-        )?;
-        tx.execute(
-            "DELETE FROM security_events WHERE last_seen_at < ?1",
-            params![security_since],
-        )
-        .map_err(|e| format!("清理安全事件失败：{e}"))?;
-        tx.commit()
-            .map_err(|e| format!("提交查询数据清理失败：{e}"))?;
-        // external content 的 FTS 删除会留下旧倒排段。正数 merge 可能因没有足够
-        // 同层段而空转；维护已移到后台线程，因此直接 optimize，确保删除记录回收，
-        // 同时不再由日志分页或状态查询触发这项重写工作。
-        if pruned_logs > 0
-            && let Err(error) = optimize_query_log_search(&conn)
-        {
-            eprintln!("压缩查询日志搜索索引失败：{error}");
-        }
-        self.truncate_oversized_wal(&conn);
-        Ok(())
-    }
-
-    pub fn clear_query_logs(&self) -> Result<(), String> {
-        {
-            let conn = self.lock()?;
-            conn.execute("DELETE FROM query_logs", [])
-                .map_err(|e| format!("清除查询日志失败：{e}"))?;
-            conn.execute("DELETE FROM sqlite_sequence WHERE name = 'query_logs'", [])
-                .map_err(|e| format!("重置查询日志序号失败：{e}"))?;
-        }
-        self.vacuum()
-            .map_err(|e| format!("查询日志已清除，但回收磁盘空间失败：{e}"))
-    }
-
-    pub fn clear_statistics(&self) -> Result<(), String> {
-        {
-            let mut conn = self.lock()?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| format!("创建统计数据清除事务失败：{e}"))?;
-            tx.execute_batch(
-                "
-                DELETE FROM statistics_hourly;
-                DELETE FROM dashboard_summary_stats;
-                DELETE FROM query_log_minute_stats;
-                DELETE FROM query_log_domain_stats;
-                DELETE FROM query_log_upstream_stats;
-                DELETE FROM query_log_client_stats;
-                DELETE FROM query_log_blocklist_stats;
-                ",
-            )
-            .map_err(|e| format!("清除统计数据失败：{e}"))?;
-            mark_hourly_statistics_initialized(&tx)?;
-            tx.commit()
-                .map_err(|e| format!("提交统计数据清除失败：{e}"))?;
-        }
-        self.vacuum()
-            .map_err(|e| format!("统计数据已清除，但回收磁盘空间失败：{e}"))
-    }
-
-    pub fn log_stats(&self, retention_hours: u32) -> Result<LogStats, String> {
-        let since_hour = if retention_hours == 0 {
-            0
-        } else {
-            unix_now().saturating_sub(u64::from(retention_hours) * 3600) / 3600
-        };
-        if let Some(path) = self.read_path.as_ref() {
-            let _read_guard = self
-                .read_gate
-                .read()
-                .map_err(|_| "数据库读取门闩已损坏".to_string())?;
-            let read_conns = (0..READ_CONNECTION_POOL_SIZE)
-                .map(|_| open_read_connection(path).map(Mutex::new))
-                .collect::<Result<Vec<_>, _>>()?;
-            return parallel_log_stats(&read_conns, since_hour);
-        }
-        let conn = self.lock_read()?;
-        log_stats_with_connection(&conn, since_hour)
-    }
-
-    #[cfg(test)]
-    pub fn query_logs(
-        &self,
-        retention_hours: u32,
-        filter: &str,
-        search: &str,
-        page: u32,
-        page_size: u32,
-    ) -> Result<QueryLogPage, String> {
-        self.query_logs_advanced(QueryLogQuery {
-            retention_hours,
-            hours: None,
-            filter,
-            search,
-            domain: None,
-            source: "all",
-            query_type: "all",
-            sort: "newest",
-            cursor: None,
-            page,
-            page_size,
-        })
-    }
-
-    pub fn query_logs_advanced(&self, query: QueryLogQuery<'_>) -> Result<QueryLogPage, String> {
-        let QueryLogQuery {
-            retention_hours,
-            hours,
-            filter,
-            search,
-            domain,
-            source,
-            query_type,
-            sort,
-            cursor,
-            page,
-            page_size,
-        } = query;
-        let effective_hours = match (retention_hours, hours) {
-            (0, Some(requested)) => requested,
-            (configured, Some(requested)) => configured.min(requested),
-            (configured, None) => configured,
-        };
-        let since = if effective_hours == 0 {
-            0
-        } else {
-            unix_now().saturating_sub(u64::from(effective_hours) * 3600)
-        };
-        let since_param = u64_to_db_i64(since, "查询日志起始时间戳")?;
-        let filter_sql = match filter {
-            "blocked" => " AND blocked = 1",
-            "processed" => " AND blocked = 0 AND failed = 0",
-            "failed" => " AND failed = 1",
-            _ => "",
-        };
-        let source_sql = match source {
-            "upstream" => " AND response_source = 'upstream'",
-            "cache" => " AND response_source = 'cache'",
-            "rewrite" => " AND response_source = 'rewrite'",
-            "blocked" => " AND response_source = 'blocked'",
-            "refused" => " AND response_source = 'refused'",
-            "local_reverse" => " AND response_source = 'local_reverse'",
-            _ => "",
-        };
-        let query_type_sql = match query_type {
-            "a" => " AND query_type = 1",
-            "aaaa" => " AND query_type = 28",
-            "https" => " AND query_type = 65",
-            "other" => " AND (query_type NOT IN (1, 28, 65) OR query_type IS NULL)",
-            _ => "",
-        };
-        let order_sql = match sort {
-            "oldest" => "timestamp ASC, id ASC",
-            "slowest" => "processing_duration_ms DESC, timestamp DESC, id DESC",
-            _ => "timestamp DESC, id DESC",
-        };
-        let cursor_mode = cursor.is_some();
-        let cursor_position = parse_query_log_cursor(cursor, sort)?;
-        let cursor_sql = cursor_position.map_or_else(String::new, |position| match sort {
-            "oldest" => format!(
-                " AND (timestamp > {} OR (timestamp = {} AND id > {}))",
-                position.timestamp, position.timestamp, position.id
-            ),
-            _ => format!(
-                " AND (timestamp < {} OR (timestamp = {} AND id < {}))",
-                position.timestamp, position.timestamp, position.id
-            ),
-        });
-        let search = search.trim();
-        let domain = domain.map(str::trim).filter(|value| !value.is_empty());
-        let query_logs_source = if search.is_empty()
-            && source_sql.is_empty()
-            && query_type_sql.is_empty()
-            && order_sql == "timestamp DESC, id DESC"
-        {
-            match filter {
-                "blocked" => "query_logs INDEXED BY idx_query_logs_blocked_timestamp",
-                "processed" => "query_logs INDEXED BY idx_query_logs_processed_timestamp",
-                "failed" => "query_logs INDEXED BY idx_query_logs_failed_timestamp",
-                _ => "query_logs",
-            }
-        } else {
-            "query_logs"
-        };
-        let use_search_index = query_log_search_is_indexable(search);
-        let search_index_sql = if use_search_index {
-            " AND id IN (
-                SELECT rowid FROM query_logs_search WHERE domain LIKE :search
-                UNION
-                SELECT rowid FROM query_logs_search WHERE client_ip LIKE :search
-                UNION
-                SELECT rowid FROM query_logs_search WHERE upstream_server LIKE :search
-                UNION
-                SELECT rowid FROM query_logs_search WHERE error LIKE :search
-             )"
-        } else {
-            ""
-        };
-        let search_sql = if search.is_empty() {
-            ""
-        } else {
-            " AND (
-                domain LIKE :search
-                OR COALESCE(client_ip, '') LIKE :search
-                OR COALESCE(upstream_server, '') LIKE :search
-                OR COALESCE(error, '') LIKE :search
-             )"
-        };
-        let base_where_sql = format!(
-            "timestamp >= :since{search_index_sql}{search_sql} AND (:domain IS NULL OR domain = :domain COLLATE NOCASE){filter_sql}{source_sql}{query_type_sql}"
-        );
-        let page_where_sql = format!("{base_where_sql}{cursor_sql}");
-        // 模糊搜索的候选集构建成本远高于普通时间索引分页。把总数作为窗口列
-        // 随当前页一次算出，避免 COUNT 和列表查询各跑一遍四列 trigram 子查询。
-        let total_window_sql = if use_search_index && cursor_position.is_none() {
-            ", COUNT(*) OVER() AS matched_total"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "SELECT
-                id,
-                timestamp,
-                domain,
-                client_ip,
-                blocked,
-                forwarded,
-                failed,
-                upstream_server,
-                upstream_duration_ms,
-                processing_duration_ms,
-                error,
-                matched_rule,
-                rule_source,
-                rule_type,
-                important_overrode,
-                allowlist_rule,
-                query_type,
-                query_class,
-                transport,
-                response_source,
-                response_code,
-                response_answer_count,
-                response_answers,
-                response_truncated
-                {total_window_sql}
-             FROM {query_logs_source}
-             WHERE {page_where_sql}
-             ORDER BY {order_sql}
-             LIMIT :limit OFFSET :offset"
-        );
-        let search_pattern = format!("%{search}%");
-        let page = page.max(1);
-        let page_size = page_size.clamp(20, 200);
-        let limit = i64::from(page_size) + i64::from(cursor_mode);
-        let offset = if cursor_mode {
-            0
-        } else {
-            i64::from(page.saturating_sub(1)) * i64::from(page_size)
-        };
-        let conn = self.lock_read()?;
-        let total_sql = format!("SELECT COUNT(*) FROM {query_logs_source} WHERE {base_where_sql}");
-        let mut total = if use_search_index && cursor_position.is_none() {
-            None
-        } else {
-            Some(
-                if search.is_empty() {
-                    conn.query_row(
-                        &total_sql,
-                        named_params! {
-                            ":since": since_param,
-                            ":domain": domain,
-                        },
-                        |row| read_u64(row, 0),
-                    )
-                } else {
-                    conn.query_row(
-                        &total_sql,
-                        named_params! {
-                            ":since": since_param,
-                            ":search": search_pattern,
-                            ":domain": domain,
-                        },
-                        |row| read_u64(row, 0),
-                    )
-                }
-                .map_err(|e| format!("统计查询日志失败：{e}"))?,
-            )
-        };
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("准备查询日志失败：{e}"))?;
-        let mut rows = if search.is_empty() {
-            stmt.query(named_params! {
-                ":since": since_param,
-                ":domain": domain,
-                ":limit": limit,
-                ":offset": offset,
-            })
-        } else {
-            stmt.query(named_params! {
-                ":since": since_param,
-                ":search": search_pattern,
-                ":domain": domain,
-                ":limit": limit,
-                ":offset": offset,
-            })
-        }
-        .map_err(|e| format!("读取查询日志失败：{e}"))?;
-
-        let mut records = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("读取查询日志行失败：{e}"))?
-        {
-            if total.is_none() {
-                total = Some(read_u64(row, 24).map_err(|e| format!("读取日志总数失败：{e}"))?);
-            }
-            records.push(read_query_log_record(row).map_err(|e| format!("解析查询日志失败：{e}"))?);
-        }
-        let has_more = cursor_mode && records.len() > page_size as usize;
-        if has_more {
-            records.pop();
-        }
-        drop(rows);
-        drop(stmt);
-        // 页码超出最后一页时窗口查询没有返回行，补一次 COUNT 才能让前端纠正页码。
-        let total = match total {
-            Some(total) => total,
-            None => conn
-                .query_row(
-                    &total_sql,
-                    named_params! {
-                        ":since": since_param,
-                        ":search": search_pattern,
-                        ":domain": domain,
-                    },
-                    |row| read_u64(row, 0),
-                )
-                .map_err(|e| format!("统计查询日志失败：{e}"))?,
-        };
-        let next_cursor = if has_more {
-            records
-                .last()
-                .map(|record| encode_query_log_cursor(sort, record.timestamp, record.id))
-        } else {
-            None
-        };
-        Ok(QueryLogPage {
-            records,
-            total,
-            page,
-            page_size,
-            next_cursor,
-        })
-    }
-
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
         self.conn.lock().map_err(|_| "数据库连接已损坏".into())
     }
@@ -1188,338 +631,6 @@ impl Database {
         }
         self.lock().map(DatabaseReadGuard::Main)
     }
-
-    fn truncate_oversized_wal_at_startup(&self) {
-        let started = Instant::now();
-        let Ok(conn) = self.lock() else {
-            return;
-        };
-        if self.truncate_oversized_wal(&conn) {
-            crate::performance::log_service("数据库启动", "WAL 空间回收", started);
-        }
-    }
-
-    fn maintain_wal_if_due(&self, conn: &Connection) {
-        let now = unix_now();
-        let previous = self.last_wal_maintenance_at.load(Ordering::Relaxed);
-        if now.saturating_sub(previous) < WAL_MAINTENANCE_INTERVAL_SECONDS {
-            return;
-        }
-        let oversized = self
-            .wal_path
-            .as_ref()
-            .and_then(|path| fs::metadata(path).ok())
-            .is_some_and(|metadata| metadata.len() > WAL_TRUNCATE_THRESHOLD_BYTES);
-        if !oversized {
-            self.last_wal_maintenance_at.store(now, Ordering::Relaxed);
-            return;
-        }
-        let completed = self.truncate_oversized_wal(conn);
-        let next_base = if completed {
-            now
-        } else {
-            now.saturating_sub(
-                WAL_MAINTENANCE_INTERVAL_SECONDS.saturating_sub(WAL_MAINTENANCE_RETRY_SECONDS),
-            )
-        };
-        self.last_wal_maintenance_at
-            .store(next_base, Ordering::Relaxed);
-    }
-
-    fn truncate_oversized_wal(&self, conn: &Connection) -> bool {
-        let Some(wal_path) = self.wal_path.as_ref() else {
-            return false;
-        };
-        let Ok(metadata) = fs::metadata(wal_path) else {
-            return false;
-        };
-        if metadata.len() <= WAL_TRUNCATE_THRESHOLD_BYTES {
-            return false;
-        }
-
-        match self.checkpoint_and_truncate_wal(conn) {
-            Ok(result) if result.completed() => true,
-            Ok(result) => {
-                log_database_warning(&format!(
-                    "数据库 WAL 检查点未完成，将自动重试：busy={}，WAL 帧={}，已回写帧={}",
-                    result.busy, result.log_frames, result.checkpointed_frames
-                ));
-                false
-            }
-            Err(error) => {
-                log_database_warning(&format!("回收数据库 WAL 空间失败：{error}"));
-                false
-            }
-        }
-    }
-
-    fn checkpoint_and_truncate_wal(
-        &self,
-        conn: &Connection,
-    ) -> Result<WalCheckpointResult, String> {
-        // 阻止新的内部读取并等待现有按次只读连接关闭，保证长期运行时
-        // 不会由服务自身的读快照持续阻塞 TRUNCATE。
-        let _read_guard = self
-            .read_gate
-            .write()
-            .map_err(|_| "数据库读取门闩已损坏".to_string())?;
-        run_checkpoint_and_truncate(conn, DATABASE_BUSY_TIMEOUT)
-    }
-
-    /// 重建数据库文件，回收 DELETE 后残留的空闲页并归还磁盘。
-    /// SQLite 的 DELETE 只把页放入 freelist、不收缩文件；用户缩短保留时间、
-    /// 清理大量历史日志后调用此方法，磁盘占用才会真正下降。
-    pub fn vacuum(&self) -> Result<(), String> {
-        let conn = self.lock()?;
-        let _read_guard = self
-            .read_gate
-            .write()
-            .map_err(|_| "数据库读取门闩已损坏".to_string())?;
-        // VACUUM 不会合并 FTS5 的删除记录；大量日志清理后先压缩倒排段，
-        // 避免搜索已删除关键词时仍遍历旧 posting list。
-        optimize_query_log_search(&conn)?;
-        conn.execute_batch("VACUUM")
-            .map_err(|e| format!("压缩数据库失败：{e}"))?;
-        // VACUUM 经由 WAL 重写数据，随后显式检查点并截断，确保 -wal 文件占用同步下降
-        let _ = run_checkpoint_and_truncate(&conn, DATABASE_BUSY_TIMEOUT);
-        Ok(())
-    }
-
-    /// 定时清理后按需回收：仅当空闲页(freelist)堆积超过阈值时才整库 VACUUM。
-    /// 稳态下空闲页会被新日志复用、占比很低，不会触发；只有长期定时删除
-    /// 导致空闲堆积过多时才压缩一次，避免每轮清理都为极小收益重写整库。
-    /// 返回是否执行了压缩。
-    pub fn vacuum_if_bloated(&self) -> Result<bool, String> {
-        // 先在独立作用域内读取空闲页指标并释放写连接，避免下面 vacuum() 重复加锁死锁
-        let bloated = {
-            let conn = self.lock()?;
-            let freelist: i64 = conn
-                .query_row("PRAGMA freelist_count", [], |row| row.get(0))
-                .map_err(|e| format!("读取数据库空闲页数失败：{e}"))?;
-            let page_count: i64 = conn
-                .query_row("PRAGMA page_count", [], |row| row.get(0))
-                .map_err(|e| format!("读取数据库总页数失败：{e}"))?;
-            let page_size: i64 = conn
-                .query_row("PRAGMA page_size", [], |row| row.get(0))
-                .map_err(|e| format!("读取数据库页大小失败：{e}"))?;
-            freelist_is_bloated(freelist, page_count, page_size)
-        };
-        if bloated {
-            self.vacuum()?;
-        }
-        Ok(bloated)
-    }
-}
-
-fn wal_path_for_database(database_path: &Path) -> PathBuf {
-    let mut path = database_path.as_os_str().to_os_string();
-    path.push("-wal");
-    path.into()
-}
-
-fn run_checkpoint_and_truncate(
-    conn: &Connection,
-    wait: Duration,
-) -> Result<WalCheckpointResult, String> {
-    conn.busy_timeout(wait)
-        .map_err(|e| format!("设置 WAL 回收等待策略失败：{e}"))?;
-    let checkpoint_result = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok(WalCheckpointResult {
-                busy: row.get(0)?,
-                log_frames: row.get(1)?,
-                checkpointed_frames: row.get(2)?,
-            })
-        })
-        .map_err(|e| format!("执行 WAL 检查点失败：{e}"));
-    let restore_result = conn
-        .busy_timeout(DATABASE_BUSY_TIMEOUT)
-        .map_err(|e| format!("恢复数据库等待超时失败：{e}"));
-
-    match (checkpoint_result, restore_result) {
-        (Ok(result), Ok(())) => Ok(result),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-    }
-}
-
-/// 判断空闲页是否堆积到值得整库压缩：绝对空闲空间和占比都超过阈值才返回 true。
-/// 双阈值避免小库频繁重写，也避免大库里少量空闲误触发。
-fn freelist_is_bloated(freelist_pages: i64, page_count: i64, page_size: i64) -> bool {
-    if freelist_pages <= 0 || page_count <= 0 || page_size <= 0 {
-        return false;
-    }
-    let free_bytes = (freelist_pages as u64).saturating_mul(page_size as u64);
-    let ratio = freelist_pages as f64 / page_count as f64;
-    free_bytes >= VACUUM_FREELIST_MIN_BYTES && ratio >= VACUUM_FREELIST_MIN_RATIO
-}
-
-fn log_stats_with_connection(conn: &Connection, since_hour: u64) -> Result<LogStats, String> {
-    let totals = total_log_counts(conn, since_hour)?;
-    let (query_domains, blocked_domains) = grouped_domain_counts(conn, since_hour)?;
-    let (client_requests, client_blocked) = client_counts(conn, since_hour)?;
-    Ok(LogStats {
-        queries: totals.queries,
-        blocked: totals.blocked,
-        forwarded: totals.forwarded,
-        failed: totals.failed,
-        query_domains,
-        blocked_domains,
-        client_requests,
-        client_blocked,
-        blocklist_hits: blocklist_hit_counts(conn, since_hour)?,
-        traffic: traffic_buckets(conn)?,
-        traffic_totals: totals.traffic,
-        domain_traffic: domain_traffic_counts(conn, since_hour)?,
-        client_traffic: client_traffic_counts(conn, since_hour)?,
-        upstream_requests: upstream_request_counts(conn, since_hour)?,
-        upstream_avg_latency: upstream_avg_latency(conn, since_hour)?,
-        dashboard_started_at: totals.started_at,
-        dashboard_ended_at: totals.ended_at,
-    })
-}
-
-fn parallel_log_stats(
-    read_conns: &[Mutex<Connection>],
-    since_hour: u64,
-) -> Result<LogStats, String> {
-    std::thread::scope(|scope| {
-        let totals_conn = &read_conns[0];
-        let domains_conn = &read_conns[1];
-        let clients_conn = &read_conns[2];
-        let upstreams_conn = &read_conns[3];
-
-        let totals = scope.spawn(move || {
-            let conn = totals_conn
-                .lock()
-                .map_err(|_| "数据库统计连接已损坏".to_string())?;
-            Ok::<_, String>((
-                total_log_counts(&conn, since_hour)?,
-                traffic_buckets(&conn)?,
-            ))
-        });
-        let domains = scope.spawn(move || {
-            let conn = domains_conn
-                .lock()
-                .map_err(|_| "数据库域名排行连接已损坏".to_string())?;
-            let (query_domains, blocked_domains) = grouped_domain_counts(&conn, since_hour)?;
-            Ok::<_, String>((
-                query_domains,
-                blocked_domains,
-                domain_traffic_counts(&conn, since_hour)?,
-            ))
-        });
-        let clients = scope.spawn(move || {
-            let conn = clients_conn
-                .lock()
-                .map_err(|_| "数据库客户端排行连接已损坏".to_string())?;
-            let (client_requests, client_blocked) = client_counts(&conn, since_hour)?;
-            Ok::<_, String>((
-                client_requests,
-                client_blocked,
-                blocklist_hit_counts(&conn, since_hour)?,
-                client_traffic_counts(&conn, since_hour)?,
-            ))
-        });
-        let upstreams = scope.spawn(move || {
-            let conn = upstreams_conn
-                .lock()
-                .map_err(|_| "数据库上游排行连接已损坏".to_string())?;
-            Ok::<_, String>((
-                upstream_request_counts(&conn, since_hour)?,
-                upstream_avg_latency(&conn, since_hour)?,
-            ))
-        });
-
-        let (totals, traffic) = totals
-            .join()
-            .map_err(|_| "数据库统计线程异常".to_string())??;
-        let (query_domains, blocked_domains, domain_traffic) = domains
-            .join()
-            .map_err(|_| "数据库域名排行线程异常".to_string())??;
-        let (client_requests, client_blocked, blocklist_hits, client_traffic) = clients
-            .join()
-            .map_err(|_| "数据库客户端排行线程异常".to_string())??;
-        let (upstream_requests, upstream_avg_latency) = upstreams
-            .join()
-            .map_err(|_| "数据库上游排行线程异常".to_string())??;
-
-        Ok(LogStats {
-            queries: totals.queries,
-            blocked: totals.blocked,
-            forwarded: totals.forwarded,
-            failed: totals.failed,
-            query_domains,
-            blocked_domains,
-            client_requests,
-            client_blocked,
-            blocklist_hits,
-            traffic,
-            traffic_totals: totals.traffic,
-            domain_traffic,
-            client_traffic,
-            upstream_requests,
-            upstream_avg_latency,
-            dashboard_started_at: totals.started_at,
-            dashboard_ended_at: totals.ended_at,
-        })
-    })
-}
-
-fn read_dashboard_totals(row: &Row<'_>) -> rusqlite::Result<DashboardTotals> {
-    Ok(DashboardTotals {
-        queries: read_u64(row, 0)?,
-        blocked: read_u64(row, 1)?,
-        forwarded: read_u64(row, 2)?,
-        failed: read_u64(row, 3)?,
-        traffic: TrafficTotals {
-            client_bytes_in: read_u64(row, 4)?,
-            client_bytes_out: read_u64(row, 5)?,
-            upstream_bytes_out: read_u64(row, 6)?,
-            upstream_bytes_in: read_u64(row, 7)?,
-            cache_saved_bytes: read_u64(row, 8)?,
-        },
-        started_at: read_optional_u64(row, 9)?,
-        ended_at: read_optional_u64(row, 10)?,
-    })
-}
-
-fn total_log_counts(conn: &Connection, since_hour: u64) -> Result<DashboardTotals, String> {
-    if since_hour == 0 {
-        return conn
-            .query_row(
-                "SELECT queries, blocked, forwarded, failed,
-                        client_bytes_in, client_bytes_out,
-                        upstream_bytes_out, upstream_bytes_in, cache_saved_bytes,
-                        first_seen_at, last_seen_at
-                 FROM dashboard_summary_stats
-                 WHERE scope = 'all' AND dimension = 'total' AND value = ''",
-                [],
-                read_dashboard_totals,
-            )
-            .optional()
-            .map(|counts| counts.unwrap_or_default())
-            .map_err(|e| format!("读取永久累计统计失败：{e}"));
-    }
-    let since = u64_to_db_i64(since_hour, "统计起始小时")?;
-    conn.query_row(
-        "SELECT
-            COALESCE(SUM(queries), 0),
-            COALESCE(SUM(blocked), 0),
-            COALESCE(SUM(forwarded), 0),
-            COALESCE(SUM(failed), 0),
-            COALESCE(SUM(client_bytes_in), 0),
-            COALESCE(SUM(client_bytes_out), 0),
-            COALESCE(SUM(upstream_bytes_out), 0),
-            COALESCE(SUM(upstream_bytes_in), 0),
-            COALESCE(SUM(cache_saved_bytes), 0),
-            MIN(hour) * 3600,
-            MAX(hour) * 3600
-         FROM statistics_hourly
-         WHERE dimension = 'total' AND value = '' AND hour >= ?1",
-        params![since],
-        read_dashboard_totals,
-    )
-    .map_err(|e| format!("读取仪表盘累计统计失败：{e}"))
 }
 
 fn open_read_connection(path: &std::path::Path) -> Result<Connection, String> {
@@ -1544,1276 +655,6 @@ fn log_database_warning(message: &str) {
     eprintln!("{message}");
     #[cfg(windows)]
     crate::privileged_bridge::write_windows_service_performance_log(message);
-}
-
-fn execute_query_log_insert(
-    stmt: &mut rusqlite::Statement<'_>,
-    entry: &QueryLogEntry,
-    anonymize_client_ip: bool,
-    timestamp: u64,
-) -> Result<(), String> {
-    let timestamp = u64_to_db_i64(timestamp, "查询日志时间戳")?;
-    let upstream_duration_ms = optional_u64_to_db_i64(entry.upstream_duration_ms, "上游响应时间")?;
-    let client_ip = stored_client_ip(entry, anonymize_client_ip);
-    let response_answers = entry
-        .response
-        .as_ref()
-        .map(|response| serde_json::to_string(&response.answers))
-        .transpose()
-        .map_err(|e| format!("序列化 DNS 响应记录失败：{e}"))?;
-
-    stmt.execute(params![
-        timestamp,
-        entry.domain.as_str(),
-        client_ip.as_deref(),
-        bool_to_i64(entry.blocked),
-        bool_to_i64(entry.forwarded),
-        bool_to_i64(entry.failed),
-        entry.upstream_server.as_deref(),
-        upstream_duration_ms,
-        entry.processing_duration_ms,
-        entry.error.as_deref(),
-        entry.matched_rule.as_deref(),
-        entry.rule_source.as_deref(),
-        entry.rule_type.as_deref(),
-        bool_to_i64(entry.important_overrode),
-        entry.allowlist_rule.as_deref(),
-        i64::from(entry.query_type),
-        i64::from(entry.query_class),
-        entry.transport.as_str(),
-        entry.response_source.as_str(),
-        entry
-            .response
-            .as_ref()
-            .map(|response| i64::from(response.code)),
-        entry
-            .response
-            .as_ref()
-            .map(|response| i64::from(response.answer_count)),
-        response_answers.as_deref(),
-        entry
-            .response
-            .as_ref()
-            .map(|response| bool_to_i64(response.truncated)),
-    ])
-    .map_err(|e| format!("写入查询日志失败：{e}"))?;
-    Ok(())
-}
-
-fn aggregate_hourly_stats(
-    entries: &[QueryPersistenceEntry],
-    timestamp: u64,
-) -> HashMap<HourlyStatKey, StatDelta> {
-    let hour = timestamp / 3600;
-    let mut stats = HashMap::new();
-    for persisted in entries.iter().filter(|entry| entry.persist_statistics) {
-        let entry = &persisted.entry;
-        let traffic = entry.traffic;
-        add_stat_delta(
-            &mut stats,
-            HourlyStatKey {
-                hour,
-                dimension: "total",
-                value: String::new(),
-            },
-            StatDelta {
-                queries: u64::from(!persisted.traffic_only),
-                blocked: u64::from(entry.blocked && !persisted.traffic_only),
-                forwarded: u64::from(entry.forwarded && !persisted.traffic_only),
-                failed: u64::from(entry.failed && !persisted.traffic_only),
-                traffic,
-                ..StatDelta::default()
-            },
-        );
-        // 后台缓存刷新没有真实客户端，除流量外不参与任何排行。
-        if persisted.traffic_only {
-            continue;
-        }
-        add_stat_delta(
-            &mut stats,
-            HourlyStatKey {
-                hour,
-                dimension: "domain",
-                value: entry.domain.clone(),
-            },
-            StatDelta {
-                queries: 1,
-                blocked: u64::from(entry.blocked),
-                traffic,
-                ..StatDelta::default()
-            },
-        );
-
-        if let Some(client_ip) = stored_client_ip(entry, persisted.anonymize_client_ip)
-            && !client_ip.is_empty()
-        {
-            add_stat_delta(
-                &mut stats,
-                HourlyStatKey {
-                    hour,
-                    dimension: "client",
-                    value: client_ip,
-                },
-                StatDelta {
-                    queries: 1,
-                    blocked: u64::from(entry.blocked),
-                    traffic,
-                    ..StatDelta::default()
-                },
-            );
-        }
-
-        if entry.forwarded
-            && let Some(upstream_server) = entry.upstream_server.as_deref()
-        {
-            add_stat_delta(
-                &mut stats,
-                HourlyStatKey {
-                    hour,
-                    dimension: "upstream",
-                    value: upstream_server.to_string(),
-                },
-                StatDelta {
-                    requests: 1,
-                    latency_total_ms: entry.upstream_duration_ms.unwrap_or_default(),
-                    latency_samples: u64::from(entry.upstream_duration_ms.is_some()),
-                    ..StatDelta::default()
-                },
-            );
-        }
-
-        if entry.blocked {
-            let rule_source = entry
-                .rule_source
-                .as_deref()
-                .filter(|source| !source.is_empty())
-                .unwrap_or("未知来源");
-            add_stat_delta(
-                &mut stats,
-                HourlyStatKey {
-                    hour,
-                    dimension: "blocklist",
-                    value: rule_source.to_string(),
-                },
-                StatDelta {
-                    blocked: 1,
-                    ..StatDelta::default()
-                },
-            );
-        }
-    }
-    stats
-}
-
-fn add_stat_delta(
-    stats: &mut HashMap<HourlyStatKey, StatDelta>,
-    key: HourlyStatKey,
-    delta: StatDelta,
-) {
-    let current = stats.entry(key).or_default();
-    current.queries = current.queries.saturating_add(delta.queries);
-    current.blocked = current.blocked.saturating_add(delta.blocked);
-    current.forwarded = current.forwarded.saturating_add(delta.forwarded);
-    current.failed = current.failed.saturating_add(delta.failed);
-    current.requests = current.requests.saturating_add(delta.requests);
-    current.latency_total_ms = current
-        .latency_total_ms
-        .saturating_add(delta.latency_total_ms);
-    current.latency_samples = current
-        .latency_samples
-        .saturating_add(delta.latency_samples);
-    let traffic = &mut current.traffic;
-    traffic.client_bytes_in = traffic
-        .client_bytes_in
-        .saturating_add(delta.traffic.client_bytes_in);
-    traffic.client_bytes_out = traffic
-        .client_bytes_out
-        .saturating_add(delta.traffic.client_bytes_out);
-    traffic.upstream_bytes_out = traffic
-        .upstream_bytes_out
-        .saturating_add(delta.traffic.upstream_bytes_out);
-    traffic.upstream_bytes_in = traffic
-        .upstream_bytes_in
-        .saturating_add(delta.traffic.upstream_bytes_in);
-    traffic.cache_saved_bytes = traffic
-        .cache_saved_bytes
-        .saturating_add(delta.traffic.cache_saved_bytes);
-}
-
-fn execute_hourly_stat_upsert(
-    statement: &mut rusqlite::Statement<'_>,
-    key: &HourlyStatKey,
-    delta: &StatDelta,
-) -> Result<(), String> {
-    statement
-        .execute(params![
-            u64_to_db_i64(key.hour, "统计小时")?,
-            key.dimension,
-            key.value,
-            u64_to_db_i64(delta.queries, "统计查询数")?,
-            u64_to_db_i64(delta.blocked, "统计拦截数")?,
-            u64_to_db_i64(delta.forwarded, "统计转发数")?,
-            u64_to_db_i64(delta.failed, "统计失败数")?,
-            u64_to_db_i64(delta.requests, "统计上游请求数")?,
-            u64_to_db_i64(delta.latency_total_ms, "统计上游总耗时")?,
-            u64_to_db_i64(delta.latency_samples, "统计上游耗时样本数")?,
-            u64_to_db_i64(delta.traffic.client_bytes_in, "统计客户端上行字节")?,
-            u64_to_db_i64(delta.traffic.client_bytes_out, "统计客户端下行字节")?,
-            u64_to_db_i64(delta.traffic.upstream_bytes_out, "统计上游发送字节")?,
-            u64_to_db_i64(delta.traffic.upstream_bytes_in, "统计上游接收字节")?,
-            u64_to_db_i64(delta.traffic.cache_saved_bytes, "统计缓存节省字节")?,
-        ])
-        .map_err(|e| format!("写入小时统计失败：{e}"))?;
-    Ok(())
-}
-
-fn execute_lifetime_stat_upsert(
-    statement: &mut rusqlite::Statement<'_>,
-    key: &HourlyStatKey,
-    delta: &StatDelta,
-    observed_at: u64,
-) -> Result<(), String> {
-    statement
-        .execute(params![
-            key.dimension,
-            key.value,
-            u64_to_db_i64(delta.queries, "永久统计查询数")?,
-            u64_to_db_i64(delta.blocked, "永久统计拦截数")?,
-            u64_to_db_i64(delta.forwarded, "永久统计转发数")?,
-            u64_to_db_i64(delta.failed, "永久统计失败数")?,
-            u64_to_db_i64(delta.requests, "永久统计上游请求数")?,
-            u64_to_db_i64(delta.latency_total_ms, "永久统计上游总耗时")?,
-            u64_to_db_i64(delta.latency_samples, "永久统计上游耗时样本数")?,
-            u64_to_db_i64(delta.traffic.client_bytes_in, "永久统计客户端上行字节")?,
-            u64_to_db_i64(delta.traffic.client_bytes_out, "永久统计客户端下行字节")?,
-            u64_to_db_i64(delta.traffic.upstream_bytes_out, "永久统计上游发送字节")?,
-            u64_to_db_i64(delta.traffic.upstream_bytes_in, "永久统计上游接收字节")?,
-            u64_to_db_i64(delta.traffic.cache_saved_bytes, "永久统计缓存节省字节")?,
-            u64_to_db_i64(observed_at, "永久统计观测时间")?,
-        ])
-        .map_err(|e| format!("写入永久统计失败：{e}"))?;
-    Ok(())
-}
-
-fn stored_client_ip(entry: &QueryLogEntry, anonymize_client_ip: bool) -> Option<String> {
-    entry.client_ip.as_deref().map(|ip| {
-        if anonymize_client_ip {
-            anonymize_ip(ip)
-        } else {
-            ip.to_string()
-        }
-    })
-}
-
-fn read_query_log_record(row: &Row<'_>) -> rusqlite::Result<QueryLogRecord> {
-    let response_code = row.get::<_, Option<u8>>(20)?;
-    let response_answer_count = row.get::<_, Option<u16>>(21)?.unwrap_or_default();
-    let response_answers = row
-        .get::<_, Option<String>>(22)?
-        .and_then(|value| serde_json::from_str::<Vec<DnsResponseAnswer>>(&value).ok())
-        .unwrap_or_default();
-    let response_truncated = row.get::<_, Option<i64>>(23)?.unwrap_or_default() != 0;
-    let response = response_code.map(|code| DnsResponseSummary {
-        code,
-        answer_count: response_answer_count,
-        answers: response_answers,
-        truncated: response_truncated,
-    });
-
-    Ok(QueryLogRecord {
-        id: row.get(0)?,
-        timestamp: read_u64(row, 1)?,
-        domain: row.get(2)?,
-        client_ip: row.get(3)?,
-        blocked: row.get::<_, i64>(4)? != 0,
-        forwarded: row.get::<_, i64>(5)? != 0,
-        failed: row.get::<_, i64>(6)? != 0,
-        upstream_server: row.get(7)?,
-        upstream_duration_ms: read_optional_u64(row, 8)?,
-        processing_duration_ms: row.get(9)?,
-        error: row.get(10)?,
-        matched_rule: row.get(11)?,
-        rule_source: row.get(12)?,
-        rule_type: row.get(13)?,
-        important_overrode: row.get::<_, i64>(14)? != 0,
-        allowlist_rule: row.get(15)?,
-        query_type: row.get(16)?,
-        query_class: row.get(17)?,
-        transport: row.get(18)?,
-        response_source: row.get(19)?,
-        response,
-    })
-}
-
-fn query_log_search_is_indexable(search: &str) -> bool {
-    // trigram 至少需要三个字符。LIKE 中的通配符必须继续走原查询，否则会改变
-    // 既有搜索语义；NUL 也回退给普通 LIKE 处理。
-    search.chars().count() >= 3
-        && !search
-            .chars()
-            .any(|character| matches!(character, '%' | '_' | '\0'))
-}
-
-#[derive(Clone, Copy)]
-struct QueryLogCursorPosition {
-    timestamp: i64,
-    id: i64,
-}
-
-fn parse_query_log_cursor(
-    cursor: Option<&str>,
-    sort: &str,
-) -> Result<Option<QueryLogCursorPosition>, String> {
-    let Some(cursor) = cursor.map(str::trim).filter(|cursor| !cursor.is_empty()) else {
-        return Ok(None);
-    };
-    if !matches!(sort, "newest" | "oldest") {
-        return Err("当前排序方式不支持游标分页".into());
-    }
-    let mut parts = cursor.split(':');
-    let version = parts.next();
-    let cursor_sort = parts.next();
-    let timestamp = parts.next();
-    let id = parts.next();
-    if version != Some("v1")
-        || cursor_sort != Some(sort)
-        || parts.next().is_some()
-        || timestamp.is_none()
-        || id.is_none()
-    {
-        return Err("查询日志分页游标无效或已过期".into());
-    }
-    let timestamp = timestamp
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value >= 0)
-        .ok_or_else(|| "查询日志分页游标时间戳无效".to_string())?;
-    let id = id
-        .and_then(|value| value.parse::<i64>().ok())
-        .filter(|value| *value >= 0)
-        .ok_or_else(|| "查询日志分页游标记录 ID 无效".to_string())?;
-    Ok(Some(QueryLogCursorPosition { timestamp, id }))
-}
-
-fn encode_query_log_cursor(sort: &str, timestamp: u64, id: i64) -> String {
-    format!("v1:{sort}:{timestamp}:{id}")
-}
-
-fn init_schema(conn: &Connection) -> Result<(), String> {
-    let dropped_legacy_search = drop_legacy_sized_query_log_search(conn)?;
-    let query_log_search_existed = sqlite_object_exists(conn, "table", "query_logs_search")
-        .map_err(|e| format!("检查查询日志搜索索引失败：{e}"))?;
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-
-        CREATE TABLE IF NOT EXISTS app_config (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            value TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS database_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        ) WITHOUT ROWID;
-
-        -- Web 管理密码哈希单独存表，不放进 app_config：配置导出/导入天然不携带密码，
-        -- 也不会因为导入别处的配置而带进别人的密码。桌面版不建登录流程，但表结构保持
-        -- 无条件创建，这样同一个数据目录在 desktop 与 web-admin 构建之间可以互换。
-        CREATE TABLE IF NOT EXISTS web_admin_credential (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            password_hash TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-
-        -- 安全事件此前只存在内存里，重启即丢。这里落盘保存聚合后的条目：
-        -- (类型, 协议, 客户端, 原因, 首次时间) 天然唯一，增量写入累加计数并更新末次时间。
-        CREATE TABLE IF NOT EXISTS security_events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            event_type TEXT NOT NULL,
-            protocol TEXT NOT NULL,
-            client_ip TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            first_seen_at INTEGER NOT NULL,
-            last_seen_at INTEGER NOT NULL,
-            count INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS query_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp INTEGER NOT NULL,
-            domain TEXT NOT NULL,
-            client_ip TEXT,
-            blocked INTEGER NOT NULL DEFAULT 0,
-            forwarded INTEGER NOT NULL DEFAULT 0,
-            failed INTEGER NOT NULL DEFAULT 0,
-            upstream_server TEXT,
-            upstream_duration_ms INTEGER,
-            processing_duration_ms REAL,
-            error TEXT,
-            matched_rule TEXT,
-            rule_source TEXT,
-            rule_type TEXT,
-            important_overrode INTEGER NOT NULL DEFAULT 0,
-            allowlist_rule TEXT,
-            query_type INTEGER,
-            query_class INTEGER,
-            transport TEXT,
-            response_source TEXT,
-            response_code INTEGER,
-            response_answer_count INTEGER,
-            response_answers TEXT,
-            response_truncated INTEGER
-        );
-
-        CREATE TABLE IF NOT EXISTS query_log_minute_stats (
-            minute INTEGER PRIMARY KEY,
-            queries INTEGER NOT NULL DEFAULT 0,
-            blocked INTEGER NOT NULL DEFAULT 0,
-            forwarded INTEGER NOT NULL DEFAULT 0,
-            failed INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE TABLE IF NOT EXISTS query_log_domain_stats (
-            minute INTEGER NOT NULL,
-            domain TEXT NOT NULL,
-            queries INTEGER NOT NULL DEFAULT 0,
-            blocked INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (minute, domain)
-        );
-
-        CREATE TABLE IF NOT EXISTS query_log_upstream_stats (
-            minute INTEGER NOT NULL,
-            upstream_server TEXT NOT NULL,
-            requests INTEGER NOT NULL DEFAULT 0,
-            latency_total_ms INTEGER NOT NULL DEFAULT 0,
-            latency_samples INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (minute, upstream_server)
-        );
-
-        CREATE TABLE IF NOT EXISTS query_log_client_stats (
-            minute INTEGER NOT NULL,
-            client_ip TEXT NOT NULL,
-            queries INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (minute, client_ip)
-        );
-
-        CREATE TABLE IF NOT EXISTS query_log_blocklist_stats (
-            minute INTEGER NOT NULL,
-            rule_source TEXT NOT NULL,
-            hits INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (minute, rule_source)
-        );
-
-        CREATE TABLE IF NOT EXISTS dashboard_summary_stats (
-            scope TEXT NOT NULL,
-            dimension TEXT NOT NULL,
-            value TEXT NOT NULL,
-            queries INTEGER NOT NULL DEFAULT 0,
-            blocked INTEGER NOT NULL DEFAULT 0,
-            forwarded INTEGER NOT NULL DEFAULT 0,
-            failed INTEGER NOT NULL DEFAULT 0,
-            requests INTEGER NOT NULL DEFAULT 0,
-            latency_total_ms INTEGER NOT NULL DEFAULT 0,
-            latency_samples INTEGER NOT NULL DEFAULT 0,
-            client_bytes_in INTEGER NOT NULL DEFAULT 0,
-            client_bytes_out INTEGER NOT NULL DEFAULT 0,
-            upstream_bytes_out INTEGER NOT NULL DEFAULT 0,
-            upstream_bytes_in INTEGER NOT NULL DEFAULT 0,
-            cache_saved_bytes INTEGER NOT NULL DEFAULT 0,
-            first_seen_at INTEGER NOT NULL,
-            last_seen_at INTEGER NOT NULL,
-            PRIMARY KEY (scope, dimension, value)
-        ) WITHOUT ROWID;
-
-        CREATE TABLE IF NOT EXISTS statistics_hourly (
-            hour INTEGER NOT NULL,
-            dimension TEXT NOT NULL,
-            value TEXT NOT NULL,
-            queries INTEGER NOT NULL DEFAULT 0,
-            blocked INTEGER NOT NULL DEFAULT 0,
-            forwarded INTEGER NOT NULL DEFAULT 0,
-            failed INTEGER NOT NULL DEFAULT 0,
-            requests INTEGER NOT NULL DEFAULT 0,
-            latency_total_ms INTEGER NOT NULL DEFAULT 0,
-            latency_samples INTEGER NOT NULL DEFAULT 0,
-            client_bytes_in INTEGER NOT NULL DEFAULT 0,
-            client_bytes_out INTEGER NOT NULL DEFAULT 0,
-            upstream_bytes_out INTEGER NOT NULL DEFAULT 0,
-            upstream_bytes_in INTEGER NOT NULL DEFAULT 0,
-            cache_saved_bytes INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (hour, dimension, value)
-        ) WITHOUT ROWID;
-        ",
-    )
-    .map_err(|e| format!("初始化数据库失败：{e}"))?;
-    add_column_if_missing(conn, "query_logs", "upstream_server", "TEXT")?;
-    add_column_if_missing(conn, "query_logs", "upstream_duration_ms", "INTEGER")?;
-    add_column_if_missing(conn, "query_logs", "processing_duration_ms", "REAL")?;
-    add_column_if_missing(conn, "query_logs", "matched_rule", "TEXT")?;
-    add_column_if_missing(conn, "query_logs", "rule_source", "TEXT")?;
-    add_column_if_missing(conn, "query_logs", "rule_type", "TEXT")?;
-    add_column_if_missing(
-        conn,
-        "query_logs",
-        "important_overrode",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-    add_column_if_missing(conn, "query_logs", "allowlist_rule", "TEXT")?;
-    add_column_if_missing(conn, "query_logs", "query_type", "INTEGER")?;
-    add_column_if_missing(conn, "query_logs", "query_class", "INTEGER")?;
-    add_column_if_missing(conn, "query_logs", "transport", "TEXT")?;
-    add_column_if_missing(conn, "query_logs", "response_source", "TEXT")?;
-    add_column_if_missing(conn, "query_logs", "response_code", "INTEGER")?;
-    add_column_if_missing(conn, "query_logs", "response_answer_count", "INTEGER")?;
-    add_column_if_missing(conn, "query_logs", "response_answers", "TEXT")?;
-    add_column_if_missing(conn, "query_logs", "response_truncated", "INTEGER")?;
-    // 流量统计是后加的，老库按 0 起算：既往查询没有留下报文长度，无法回填。
-    for table in ["statistics_hourly", "dashboard_summary_stats"] {
-        for column in [
-            "client_bytes_in",
-            "client_bytes_out",
-            "upstream_bytes_out",
-            "upstream_bytes_in",
-            "cache_saved_bytes",
-        ] {
-            add_column_if_missing(conn, table, column, "INTEGER NOT NULL DEFAULT 0")?;
-        }
-    }
-    conn.execute_batch(
-        "
-        -- columnsize = 0 省掉逐行的列长度记录：detail = none 下本就无法用 bm25 排序，
-        -- 搜索只做 LIKE 匹配，这份 docsize 影子表纯属额外占用。
-        CREATE VIRTUAL TABLE IF NOT EXISTS query_logs_search USING fts5(
-            domain,
-            client_ip,
-            upstream_server,
-            error,
-            content = 'query_logs',
-            content_rowid = 'id',
-            tokenize = 'trigram',
-            detail = 'none',
-            columnsize = 0
-        );
-
-        CREATE TRIGGER IF NOT EXISTS query_logs_search_insert
-        AFTER INSERT ON query_logs BEGIN
-            INSERT INTO query_logs_search(
-                rowid, domain, client_ip, upstream_server, error
-            ) VALUES (
-                new.id, new.domain, new.client_ip, new.upstream_server, new.error
-            );
-        END;
-        CREATE TRIGGER IF NOT EXISTS query_logs_search_delete
-        AFTER DELETE ON query_logs BEGIN
-            INSERT INTO query_logs_search(
-                query_logs_search, rowid, domain, client_ip, upstream_server, error
-            ) VALUES (
-                'delete', old.id, old.domain, old.client_ip, old.upstream_server, old.error
-            );
-        END;
-        CREATE TRIGGER IF NOT EXISTS query_logs_search_update
-        AFTER UPDATE OF domain, client_ip, upstream_server, error ON query_logs BEGIN
-            INSERT INTO query_logs_search(
-                query_logs_search, rowid, domain, client_ip, upstream_server, error
-            ) VALUES (
-                'delete', old.id, old.domain, old.client_ip, old.upstream_server, old.error
-            );
-            INSERT INTO query_logs_search(
-                rowid, domain, client_ip, upstream_server, error
-            ) VALUES (
-                new.id, new.domain, new.client_ip, new.upstream_server, new.error
-            );
-        END;
-
-        -- 下面三个旧索引服务于早期直接扫描 query_logs 的统计/精确筛选；当前统计走
-        -- 汇总表、模糊搜索走 trigram，继续维护它们只会放大每条日志的写入与占用。
-        DROP INDEX IF EXISTS idx_query_logs_domain;
-        DROP INDEX IF EXISTS idx_query_logs_blocked_domain;
-        DROP INDEX IF EXISTS idx_query_logs_upstream_server;
-
-        CREATE INDEX IF NOT EXISTS idx_query_logs_timestamp
-            ON query_logs(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_query_logs_blocked_timestamp
-            ON query_logs(timestamp DESC, id DESC) WHERE blocked = 1;
-        CREATE INDEX IF NOT EXISTS idx_query_logs_failed_timestamp
-            ON query_logs(timestamp DESC, id DESC) WHERE failed = 1;
-        CREATE INDEX IF NOT EXISTS idx_query_logs_processed_timestamp
-            ON query_logs(timestamp DESC, id DESC) WHERE blocked = 0 AND failed = 0;
-        CREATE INDEX IF NOT EXISTS idx_query_log_domain_stats_domain
-            ON query_log_domain_stats(domain);
-        CREATE INDEX IF NOT EXISTS idx_query_log_upstream_stats_upstream
-            ON query_log_upstream_stats(upstream_server);
-        CREATE INDEX IF NOT EXISTS idx_query_log_client_stats_client
-            ON query_log_client_stats(client_ip);
-        CREATE INDEX IF NOT EXISTS idx_query_log_blocklist_stats_source
-            ON query_log_blocklist_stats(rule_source);
-        -- 永久排行榜只读取非零数据。升级时移除旧的全量索引，改用新名称的部分索引；
-        -- 后续启动因 IF NOT EXISTS 不会重复重建。
-        DROP INDEX IF EXISTS idx_dashboard_summary_queries;
-        DROP INDEX IF EXISTS idx_dashboard_summary_blocked;
-        DROP INDEX IF EXISTS idx_dashboard_summary_requests;
-        CREATE INDEX IF NOT EXISTS idx_dashboard_summary_queries_nonzero
-            ON dashboard_summary_stats(scope, dimension, queries DESC, value)
-            WHERE queries > 0;
-        CREATE INDEX IF NOT EXISTS idx_dashboard_summary_blocked_nonzero
-            ON dashboard_summary_stats(scope, dimension, blocked DESC, value)
-            WHERE blocked > 0;
-        CREATE INDEX IF NOT EXISTS idx_dashboard_summary_requests_nonzero
-            ON dashboard_summary_stats(scope, dimension, requests DESC, value)
-            WHERE requests > 0;
-        CREATE INDEX IF NOT EXISTS idx_statistics_hourly_dimension_window
-            ON statistics_hourly(dimension, hour, value);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_security_events_identity
-            ON security_events(event_type, protocol, client_ip, reason, first_seen_at);
-        CREATE INDEX IF NOT EXISTS idx_security_events_last_seen
-            ON security_events(last_seen_at DESC, id DESC);
-        ",
-    )
-    .map_err(|e| format!("初始化数据库索引失败：{e}"))?;
-    let hourly_statistics_initialized = database_meta_key_exists(
-        conn,
-        HOURLY_STATISTICS_INITIALIZED_KEY,
-        "检查小时统计迁移状态",
-    )?;
-    if !hourly_statistics_initialized
-        && !table_has_rows(conn, "dashboard_summary_stats")
-            .map_err(|e| format!("检查仪表盘汇总数据失败：{e}"))?
-    {
-        backfill_query_log_stats_if_empty(conn)?;
-        backfill_dashboard_summary_if_empty(conn)?;
-    }
-    initialize_hourly_statistics(conn)?;
-    initialize_lifetime_statistics(conn)?;
-    initialize_client_blocked_statistics(conn)?;
-    migrate_blocklist_source_to_id(conn)?;
-    initialize_query_log_search(conn, query_log_search_existed)?;
-    if dropped_legacy_search {
-        mark_pending_compaction(conn)?;
-    }
-    Ok(())
-}
-
-/// 把统计与查询日志里按清单名记录的来源改写成清单 ID 标记。
-///
-/// v0.2.7 之前来源存的是清单名，改名等于换了统计对象，历史会断成两段。改用 ID 之后
-/// 需要把存量数据接上：按当前配置的「名称 → ID」对应关系回填一次。
-///
-/// 升级前就改过名、库里留下的旧名匹配不到任何清单，只能原样留着——它已经无从判断
-/// 属于哪个清单了；这类记录不在排行里显示，也不影响其它数据。
-fn migrate_blocklist_source_to_id(conn: &Connection) -> Result<(), String> {
-    if database_meta_key_exists(conn, BLOCKLIST_SOURCE_ID_KEY, "检查清单来源迁移状态")? {
-        return Ok(());
-    }
-
-    let raw: Option<String> = conn
-        .query_row("SELECT value FROM app_config WHERE id = 1", [], |row| {
-            row.get(0)
-        })
-        .optional()
-        .map_err(|e| format!("读取配置以迁移清单来源失败：{e}"))?;
-
-    if let Some(raw) = raw {
-        let config: AppConfig = serde_json::from_str(&raw)
-            .map_err(|e| format!("解析配置以迁移清单来源失败：{e}"))?;
-        for filter in &config.filters {
-            let tag = config::filter_source_tag(&filter.id);
-            if filter.name.is_empty() || filter.name == tag {
-                continue;
-            }
-            // 统计表以 value 为主键的一部分，理论上不会撞车，但按合并写更稳妥。
-            conn.execute(
-                "INSERT INTO statistics_hourly (
-                     hour, dimension, value, queries, blocked, forwarded, failed,
-                     requests, latency_total_ms, latency_samples
-                 )
-                 SELECT hour, dimension, ?2, queries, blocked, forwarded, failed,
-                        requests, latency_total_ms, latency_samples
-                 FROM statistics_hourly
-                 WHERE dimension = 'blocklist' AND value = ?1
-                 ON CONFLICT(hour, dimension, value) DO UPDATE SET
-                     queries = queries + excluded.queries,
-                     blocked = blocked + excluded.blocked,
-                     forwarded = forwarded + excluded.forwarded,
-                     failed = failed + excluded.failed,
-                     requests = requests + excluded.requests,
-                     latency_total_ms = latency_total_ms + excluded.latency_total_ms,
-                     latency_samples = latency_samples + excluded.latency_samples",
-                params![filter.name, tag],
-            )
-            .map_err(|e| format!("迁移清单小时统计失败：{e}"))?;
-            conn.execute(
-                "DELETE FROM statistics_hourly WHERE dimension = 'blocklist' AND value = ?1",
-                params![filter.name],
-            )
-            .map_err(|e| format!("清理清单旧名小时统计失败：{e}"))?;
-            conn.execute(
-                "INSERT INTO dashboard_summary_stats (
-                     scope, dimension, value, queries, blocked, forwarded, failed,
-                     requests, latency_total_ms, latency_samples, first_seen_at, last_seen_at
-                 )
-                 SELECT scope, dimension, ?2, queries, blocked, forwarded, failed,
-                        requests, latency_total_ms, latency_samples, first_seen_at, last_seen_at
-                 FROM dashboard_summary_stats
-                 WHERE dimension = 'blocklist' AND value = ?1
-                 ON CONFLICT(scope, dimension, value) DO UPDATE SET
-                     queries = queries + excluded.queries,
-                     blocked = blocked + excluded.blocked,
-                     forwarded = forwarded + excluded.forwarded,
-                     failed = failed + excluded.failed,
-                     requests = requests + excluded.requests,
-                     latency_total_ms = latency_total_ms + excluded.latency_total_ms,
-                     latency_samples = latency_samples + excluded.latency_samples,
-                     first_seen_at = min(first_seen_at, excluded.first_seen_at),
-                     last_seen_at = max(last_seen_at, excluded.last_seen_at)",
-                params![filter.name, tag],
-            )
-            .map_err(|e| format!("迁移清单累计统计失败：{e}"))?;
-            conn.execute(
-                "DELETE FROM dashboard_summary_stats WHERE dimension = 'blocklist' AND value = ?1",
-                params![filter.name],
-            )
-            .map_err(|e| format!("清理清单旧名累计统计失败：{e}"))?;
-            conn.execute(
-                "UPDATE query_logs SET rule_source = ?2 WHERE rule_source = ?1",
-                params![filter.name, tag],
-            )
-            .map_err(|e| format!("迁移查询日志清单来源失败：{e}"))?;
-        }
-    }
-
-    conn.execute(
-        "INSERT OR REPLACE INTO database_meta (key, value) VALUES (?1, '1')",
-        params![BLOCKLIST_SOURCE_ID_KEY],
-    )
-    .map_err(|e| format!("保存清单来源迁移状态失败：{e}"))?;
-    Ok(())
-}
-
-fn initialize_hourly_statistics(conn: &Connection) -> Result<(), String> {
-    let initialized = database_meta_key_exists(
-        conn,
-        HOURLY_STATISTICS_INITIALIZED_KEY,
-        "检查小时统计迁移状态",
-    )?;
-    if initialized {
-        return Ok(());
-    }
-
-    backfill_hourly_statistics_if_empty(conn)?;
-    mark_hourly_statistics_initialized(conn)
-}
-
-fn mark_hourly_statistics_initialized(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        "INSERT OR REPLACE INTO database_meta (key, value) VALUES (?1, '1')",
-        params![HOURLY_STATISTICS_INITIALIZED_KEY],
-    )
-    .map_err(|e| format!("保存小时统计迁移状态失败：{e}"))?;
-    Ok(())
-}
-
-fn initialize_lifetime_statistics(conn: &Connection) -> Result<(), String> {
-    let initialized = database_meta_key_exists(
-        conn,
-        LIFETIME_STATISTICS_INITIALIZED_KEY,
-        "检查永久统计迁移状态",
-    )?;
-    if initialized {
-        return Ok(());
-    }
-
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| format!("创建永久统计迁移事务失败：{e}"))?;
-    rebuild_lifetime_statistics(&tx, None)?;
-    tx.execute(
-        "INSERT OR REPLACE INTO database_meta (key, value) VALUES (?1, '1')",
-        params![LIFETIME_STATISTICS_INITIALIZED_KEY],
-    )
-    .map_err(|e| format!("保存永久统计迁移状态失败：{e}"))?;
-    tx.commit()
-        .map_err(|e| format!("提交永久统计迁移失败：{e}"))
-}
-
-fn initialize_client_blocked_statistics(conn: &Connection) -> Result<(), String> {
-    if database_meta_key_exists(
-        conn,
-        CLIENT_BLOCKED_STATISTICS_INITIALIZED_KEY,
-        "检查客户端拦截统计迁移状态",
-    )? {
-        return Ok(());
-    }
-    conn.execute_batch(
-        "CREATE TEMP TABLE client_blocked_backfill AS
-             SELECT timestamp / 3600 AS hour, client_ip AS value, COUNT(*) AS blocked
-             FROM query_logs
-             WHERE blocked = 1 AND client_ip IS NOT NULL AND client_ip <> ''
-             GROUP BY timestamp / 3600, client_ip;
-         CREATE UNIQUE INDEX client_blocked_backfill_key
-             ON client_blocked_backfill(hour, value);
-         UPDATE statistics_hourly
-         SET blocked = COALESCE((
-             SELECT backfill.blocked
-             FROM client_blocked_backfill AS backfill
-             WHERE backfill.hour = statistics_hourly.hour
-               AND backfill.value = statistics_hourly.value
-         ), 0)
-         WHERE dimension = 'client';
-         UPDATE dashboard_summary_stats
-         SET blocked = COALESCE((
-             SELECT SUM(hourly.blocked)
-             FROM statistics_hourly AS hourly
-             WHERE hourly.dimension = 'client'
-               AND hourly.value = dashboard_summary_stats.value
-         ), 0)
-         WHERE scope = 'all' AND dimension = 'client';
-         DROP TABLE client_blocked_backfill;",
-    )
-    .map_err(|error| format!("回填客户端拦截统计失败：{error}"))?;
-    conn.execute(
-        "INSERT OR REPLACE INTO database_meta (key, value) VALUES (?1, '1')",
-        params![CLIENT_BLOCKED_STATISTICS_INITIALIZED_KEY],
-    )
-    .map_err(|error| format!("保存客户端拦截统计迁移状态失败：{error}"))?;
-    Ok(())
-}
-
-fn rebuild_lifetime_statistics(conn: &Connection, since_hour: Option<i64>) -> Result<(), String> {
-    conn.execute(
-        "DELETE FROM dashboard_summary_stats WHERE scope = 'all'",
-        [],
-    )
-    .map_err(|e| format!("重置旧永久统计失败：{e}"))?;
-    let where_sql = if since_hour.is_some() {
-        "WHERE hour >= ?1"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "INSERT INTO dashboard_summary_stats (
-            scope, dimension, value, queries, blocked, forwarded, failed,
-            requests, latency_total_ms, latency_samples, first_seen_at, last_seen_at
-         )
-         SELECT
-            'all', dimension, value, SUM(queries), SUM(blocked), SUM(forwarded),
-            SUM(failed), SUM(requests), SUM(latency_total_ms), SUM(latency_samples),
-            MIN(hour) * 3600, MAX(hour) * 3600
-         FROM statistics_hourly
-         {where_sql}
-         GROUP BY dimension, value"
-    );
-    match since_hour {
-        Some(since_hour) => conn.execute(&sql, params![since_hour]),
-        None => conn.execute(&sql, []),
-    }
-    .map_err(|e| format!("汇总永久统计失败：{e}"))?;
-    Ok(())
-}
-
-/// 旧版本的搜索索引带 columnsize = 1，会为每条日志额外维护一份列长度记录。
-/// FTS5 的建表选项无法原地修改，只能删表；随后 init_schema 会按新选项重建结构，
-/// 内容由 initialize_query_log_search 检测到表不存在时 rebuild 补齐。
-fn drop_legacy_sized_query_log_search(conn: &Connection) -> Result<bool, String> {
-    let has_docsize = sqlite_object_exists(conn, "table", "query_logs_search_docsize")
-        .map_err(|e| format!("检查查询日志搜索索引结构失败：{e}"))?;
-    if !has_docsize {
-        return Ok(false);
-    }
-    conn.execute_batch("DROP TABLE IF EXISTS query_logs_search")
-        .map_err(|e| format!("清理旧版查询日志搜索索引失败：{e}"))?;
-    Ok(true)
-}
-
-/// 打上待压缩标记。调用点须保证 database_meta 已建好。
-fn mark_pending_compaction(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        "INSERT OR REPLACE INTO database_meta (key, value) VALUES (?1, '1')",
-        params![PENDING_COMPACTION_KEY],
-    )
-    .map(|_| ())
-    .map_err(|e| format!("标记待压缩状态失败：{e}"))
-}
-
-fn optimize_query_log_search(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        "INSERT INTO query_logs_search(query_logs_search) VALUES('optimize')",
-        [],
-    )
-    .map(|_| ())
-    .map_err(|e| format!("压缩查询日志搜索索引失败：{e}"))
-}
-
-fn initialize_query_log_search(
-    conn: &Connection,
-    search_table_existed: bool,
-) -> Result<(), String> {
-    let initialized = database_meta_key_exists(
-        conn,
-        QUERY_LOG_SEARCH_INITIALIZED_KEY,
-        "检查查询日志搜索迁移状态",
-    )?;
-    if initialized && search_table_existed {
-        return Ok(());
-    }
-
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| format!("创建查询日志搜索迁移事务失败：{e}"))?;
-    tx.execute(
-        "INSERT INTO query_logs_search(query_logs_search) VALUES('rebuild')",
-        [],
-    )
-    .map_err(|e| format!("构建查询日志搜索索引失败：{e}"))?;
-    tx.execute(
-        "INSERT OR REPLACE INTO database_meta (key, value) VALUES (?1, '1')",
-        params![QUERY_LOG_SEARCH_INITIALIZED_KEY],
-    )
-    .map_err(|e| format!("保存查询日志搜索迁移状态失败：{e}"))?;
-    tx.commit()
-        .map_err(|e| format!("提交查询日志搜索迁移失败：{e}"))
-}
-
-fn configure_connection(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -8192;
-        PRAGMA wal_autocheckpoint = 1000;
-        ",
-    )
-    .map_err(|e| format!("配置数据库连接失败：{e}"))?;
-    conn.pragma_update(
-        None,
-        "journal_size_limit",
-        WAL_JOURNAL_SIZE_LIMIT_BYTES as i64,
-    )
-    .map_err(|e| format!("配置 WAL 文件大小限制失败：{e}"))?;
-    Ok(())
-}
-
-fn backfill_query_log_stats_if_empty(conn: &Connection) -> Result<(), String> {
-    if !table_has_rows(conn, "query_logs").map_err(|e| format!("检查查询日志回填数据失败：{e}"))?
-    {
-        return Ok(());
-    }
-
-    backfill_stats_table_if_empty(
-        conn,
-        "query_log_minute_stats",
-        "
-        INSERT INTO query_log_minute_stats (minute, queries, blocked, forwarded, failed)
-        SELECT
-            timestamp / 60,
-            COUNT(*),
-            COALESCE(SUM(blocked), 0),
-            COALESCE(SUM(forwarded), 0),
-            COALESCE(SUM(failed), 0)
-        FROM query_logs
-        GROUP BY timestamp / 60;
-        ",
-    )?;
-    backfill_stats_table_if_empty(
-        conn,
-        "query_log_domain_stats",
-        "
-        INSERT INTO query_log_domain_stats (minute, domain, queries, blocked)
-        SELECT
-            timestamp / 60,
-            domain,
-            COUNT(*),
-            COALESCE(SUM(blocked), 0)
-        FROM query_logs
-        GROUP BY timestamp / 60, domain;
-        ",
-    )?;
-    backfill_stats_table_if_empty(
-        conn,
-        "query_log_upstream_stats",
-        "
-        INSERT INTO query_log_upstream_stats (
-            minute,
-            upstream_server,
-            requests,
-            latency_total_ms,
-            latency_samples
-        )
-        SELECT
-            timestamp / 60,
-            upstream_server,
-            COUNT(*),
-            COALESCE(SUM(COALESCE(upstream_duration_ms, 0)), 0),
-            COUNT(upstream_duration_ms)
-        FROM query_logs
-        WHERE forwarded = 1 AND upstream_server IS NOT NULL
-        GROUP BY timestamp / 60, upstream_server;
-        ",
-    )?;
-    backfill_stats_table_if_empty(
-        conn,
-        "query_log_client_stats",
-        "
-        INSERT INTO query_log_client_stats (minute, client_ip, queries)
-        SELECT timestamp / 60, client_ip, COUNT(*)
-        FROM query_logs
-        WHERE client_ip IS NOT NULL AND client_ip != ''
-        GROUP BY timestamp / 60, client_ip;
-        ",
-    )?;
-    backfill_stats_table_if_empty(
-        conn,
-        "query_log_blocklist_stats",
-        "
-        INSERT INTO query_log_blocklist_stats (minute, rule_source, hits)
-        SELECT
-            timestamp / 60,
-            COALESCE(NULLIF(rule_source, ''), '未知来源'),
-            COUNT(*)
-        FROM query_logs
-        WHERE blocked = 1
-        GROUP BY timestamp / 60, COALESCE(NULLIF(rule_source, ''), '未知来源');
-        ",
-    )?;
-    Ok(())
-}
-
-fn backfill_dashboard_summary_if_empty(conn: &Connection) -> Result<(), String> {
-    if table_has_rows(conn, "dashboard_summary_stats")
-        .map_err(|e| format!("检查仪表盘汇总数据失败：{e}"))?
-    {
-        return Ok(());
-    }
-    if !table_has_rows(conn, "query_log_minute_stats")
-        .map_err(|e| format!("检查旧统计数据失败：{e}"))?
-    {
-        return Ok(());
-    }
-
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| format!("创建仪表盘汇总回填事务失败：{e}"))?;
-    tx.execute_batch(
-        "
-        INSERT INTO dashboard_summary_stats (
-            scope, dimension, value, queries, blocked, forwarded, failed,
-            first_seen_at, last_seen_at
-        )
-        SELECT
-            strftime('%Y-%m-%d', minute * 60, 'unixepoch', 'localtime'),
-            'total',
-            '',
-            SUM(queries),
-            SUM(blocked),
-            SUM(forwarded),
-            SUM(failed),
-            MIN(minute) * 60,
-            MAX(minute) * 60
-        FROM query_log_minute_stats
-        GROUP BY strftime('%Y-%m-%d', minute * 60, 'unixepoch', 'localtime');
-
-        INSERT INTO dashboard_summary_stats (
-            scope, dimension, value, queries, blocked, forwarded, failed,
-            first_seen_at, last_seen_at
-        )
-        SELECT
-            'all', 'total', '', SUM(queries), SUM(blocked), SUM(forwarded), SUM(failed),
-            MIN(minute) * 60, MAX(minute) * 60
-        FROM query_log_minute_stats;
-
-        INSERT INTO dashboard_summary_stats (
-            scope, dimension, value, queries, blocked, first_seen_at, last_seen_at
-        )
-        SELECT
-            'all', 'domain', domain, SUM(queries), SUM(blocked),
-            MIN(minute) * 60, MAX(minute) * 60
-        FROM query_log_domain_stats
-        GROUP BY domain;
-
-        INSERT INTO dashboard_summary_stats (
-            scope, dimension, value, queries, first_seen_at, last_seen_at
-        )
-        SELECT
-            'all', 'client', client_ip, SUM(queries),
-            MIN(minute) * 60, MAX(minute) * 60
-        FROM query_log_client_stats
-        GROUP BY client_ip;
-
-        INSERT INTO dashboard_summary_stats (
-            scope, dimension, value, blocked, first_seen_at, last_seen_at
-        )
-        SELECT
-            'all', 'blocklist', rule_source, SUM(hits),
-            MIN(minute) * 60, MAX(minute) * 60
-        FROM query_log_blocklist_stats
-        GROUP BY rule_source;
-
-        INSERT INTO dashboard_summary_stats (
-            scope, dimension, value, requests, latency_total_ms, latency_samples,
-            first_seen_at, last_seen_at
-        )
-        SELECT
-            'all', 'upstream', upstream_server, SUM(requests),
-            SUM(latency_total_ms), SUM(latency_samples),
-            MIN(minute) * 60, MAX(minute) * 60
-        FROM query_log_upstream_stats
-        GROUP BY upstream_server;
-        ",
-    )
-    .map_err(|e| format!("回填仪表盘汇总数据失败：{e}"))?;
-    tx.commit()
-        .map_err(|e| format!("提交仪表盘汇总回填失败：{e}"))
-}
-
-fn backfill_hourly_statistics_if_empty(conn: &Connection) -> Result<(), String> {
-    if table_has_rows(conn, "statistics_hourly")
-        .map_err(|e| format!("检查小时统计数据失败：{e}"))?
-    {
-        return Ok(());
-    }
-
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| format!("创建小时统计迁移事务失败：{e}"))?;
-    if table_has_rows(&tx, "dashboard_summary_stats")
-        .map_err(|e| format!("检查旧仪表盘统计失败：{e}"))?
-    {
-        // 仪表盘汇总覆盖的历史通常比查询日志/分钟统计更长，优先迁移它，
-        // 才能在“永久”模式下保留升级前的累计总数和排行。
-        tx.execute_batch(
-            "
-            INSERT INTO statistics_hourly
-                (hour, dimension, value, queries, blocked, forwarded, failed)
-            SELECT first_seen_at / 3600, 'total', '', queries, blocked,
-                   forwarded, failed
-            FROM dashboard_summary_stats
-            WHERE dimension = 'total' AND value = '' AND scope != 'all';
-
-            INSERT INTO statistics_hourly
-                (hour, dimension, value, queries, blocked, forwarded, failed,
-                 requests, latency_total_ms, latency_samples)
-            SELECT
-                last_seen_at / 3600, dimension, value, queries, blocked, forwarded,
-                failed, requests, latency_total_ms, latency_samples
-            FROM dashboard_summary_stats
-            WHERE scope = 'all' AND dimension != 'total';
-            ",
-        )
-        .map_err(|e| format!("迁移旧仪表盘统计失败：{e}"))?;
-    } else if table_has_rows(&tx, "query_log_minute_stats")
-        .map_err(|e| format!("检查旧分钟统计失败：{e}"))?
-    {
-        tx.execute_batch(
-            "
-            INSERT INTO statistics_hourly
-                (hour, dimension, value, queries, blocked, forwarded, failed)
-            SELECT minute / 60, 'total', '', SUM(queries), SUM(blocked),
-                   SUM(forwarded), SUM(failed)
-            FROM query_log_minute_stats
-            GROUP BY minute / 60;
-
-            INSERT INTO statistics_hourly
-                (hour, dimension, value, queries, blocked)
-            SELECT minute / 60, 'domain', domain, SUM(queries), SUM(blocked)
-            FROM query_log_domain_stats
-            GROUP BY minute / 60, domain;
-
-            INSERT INTO statistics_hourly
-                (hour, dimension, value, queries)
-            SELECT minute / 60, 'client', client_ip, SUM(queries)
-            FROM query_log_client_stats
-            GROUP BY minute / 60, client_ip;
-
-            INSERT INTO statistics_hourly
-                (hour, dimension, value, blocked)
-            SELECT minute / 60, 'blocklist', rule_source, SUM(hits)
-            FROM query_log_blocklist_stats
-            GROUP BY minute / 60, rule_source;
-
-            INSERT INTO statistics_hourly
-                (hour, dimension, value, requests, latency_total_ms, latency_samples)
-            SELECT minute / 60, 'upstream', upstream_server, SUM(requests),
-                   SUM(latency_total_ms), SUM(latency_samples)
-            FROM query_log_upstream_stats
-            GROUP BY minute / 60, upstream_server;
-            ",
-        )
-        .map_err(|e| format!("迁移旧分钟统计失败：{e}"))?;
-    }
-    tx.commit()
-        .map_err(|e| format!("提交小时统计迁移失败：{e}"))
-}
-
-fn backfill_stats_table_if_empty(
-    conn: &Connection,
-    table: &str,
-    backfill_sql: &str,
-) -> Result<(), String> {
-    if table_has_rows(conn, table).map_err(|e| format!("检查 {table} 统计失败：{e}"))? {
-        return Ok(());
-    }
-    conn.execute_batch(backfill_sql)
-        .map_err(|e| format!("回填 {table} 统计失败：{e}"))
-}
-
-fn table_has_rows(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {table} LIMIT 1)"),
-        [],
-        |row| row.get(0),
-    )
-}
-
-fn database_meta_key_exists(conn: &Connection, key: &str, label: &str) -> Result<bool, String> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM database_meta WHERE key = ?1)",
-        params![key],
-        |row| row.get(0),
-    )
-    .map_err(|e| format!("{label}失败：{e}"))
-}
-
-fn sqlite_object_exists(
-    conn: &Connection,
-    object_type: &str,
-    name: &str,
-) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2
-         )",
-        params![object_type, name],
-        |row| row.get(0),
-    )
-}
-
-fn add_column_if_missing(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-    definition: &str,
-) -> Result<(), String> {
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(|e| format!("读取数据库表结构失败：{e}"))?;
-    let columns = stmt
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|e| format!("读取数据库字段失败：{e}"))?;
-
-    for current in columns {
-        if current.map_err(|e| format!("解析数据库字段失败：{e}"))? == column {
-            return Ok(());
-        }
-    }
-
-    conn.execute(
-        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-        [],
-    )
-    .map_err(|e| format!("迁移数据库字段失败：{e}"))?;
-    Ok(())
 }
 
 fn unix_now() -> u64 {
@@ -2887,13 +728,20 @@ fn read_optional_u64(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<u64
         .transpose()
 }
 
-fn anonymize_ip(value: &str) -> String {
-    match value.parse::<IpAddr>() {
-        Ok(IpAddr::V4(addr)) => {
+pub(crate) fn anonymize_ip(value: &str) -> String {
+    value
+        .parse::<IpAddr>()
+        .map(anonymized_client_ip)
+        .unwrap_or_else(|_| value.to_owned())
+}
+
+pub(crate) fn anonymized_client_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(addr) => {
             let [a, b, c, _] = addr.octets();
             format!("{a}.{b}.{c}.0")
         }
-        Ok(IpAddr::V6(addr)) => {
+        IpAddr::V6(addr) => {
             let mut segments = addr.segments();
             segments[4..].fill(0);
             segments
@@ -2902,7 +750,6 @@ fn anonymize_ip(value: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(":")
         }
-        Err(_) => value.to_string(),
     }
 }
 
@@ -2991,7 +838,10 @@ mod tests {
         assert!(!raw.contains("argon2id"));
         assert!(!raw.contains("password_hash"));
 
-        let exported = db.load_config().expect("config should load").expect("config");
+        let exported = db
+            .load_config()
+            .expect("config should load")
+            .expect("config");
         let json = serde_json::to_string(&exported).expect("config should serialize");
         assert!(!json.contains("argon2id"));
     }
@@ -3468,9 +1318,7 @@ mod tests {
         assert_eq!(builtin_hourly, 3);
 
         // 标记落库后不会重复迁移。
-        assert!(
-            database_meta_key_exists(&conn, BLOCKLIST_SOURCE_ID_KEY, "检查迁移标记").unwrap()
-        );
+        assert!(database_meta_key_exists(&conn, BLOCKLIST_SOURCE_ID_KEY, "检查迁移标记").unwrap());
     }
 
     #[test]
@@ -3523,7 +1371,7 @@ mod tests {
                     rule_type: Some("suffix block".into()),
                     important_overrode: false,
                     allowlist_rule: None,
-                traffic: TrafficTotals::default(),
+                    traffic: TrafficTotals::default(),
                 },
                 true,
             ),
@@ -3557,7 +1405,7 @@ mod tests {
                     rule_type: None,
                     important_overrode: false,
                     allowlist_rule: None,
-                traffic: TrafficTotals::default(),
+                    traffic: TrafficTotals::default(),
                 },
                 true,
             ),
@@ -3964,6 +1812,163 @@ mod tests {
         }
     }
 
+    fn seed_hourly_bytes(conn: &Connection, hour: i64) {
+        for dimension in ["total", "domain", "client"] {
+            for i in 1..=2 {
+                conn.execute(
+                    "INSERT INTO statistics_hourly (hour, dimension, value, queries, client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes)
+                     VALUES (?1, ?2, '', 1, ?3, ?3*2, ?3*3, ?3*4, ?3*5)",
+                    params![hour+i, dimension, i],
+                ).unwrap();
+            }
+        }
+    }
+
+    fn assert_lifetime_bytes(conn: &Connection) {
+        for dimension in ["total", "domain", "client"] {
+            let bytes: [i64; 5] = conn.query_row(
+                "SELECT client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes
+                 FROM dashboard_summary_stats WHERE scope='all' AND dimension=?1 AND value=''",
+                [dimension], |r| Ok([r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?])
+            ).unwrap();
+            assert_eq!(bytes, [3, 6, 9, 12, 15], "{dimension}");
+        }
+    }
+
+    #[test]
+    fn pre_hourly_summary_preserves_bytes_when_first_migrated_to_lifetime() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.lock().unwrap();
+        for dimension in ["total", "domain", "client"] {
+            conn.execute("INSERT INTO dashboard_summary_stats(scope,dimension,value,first_seen_at,last_seen_at,client_bytes_in,client_bytes_out,upstream_bytes_out,upstream_bytes_in,cache_saved_bytes)
+                VALUES('all',?1,'',3600,7200,3,6,9,12,15)",[dimension]).unwrap();
+        }
+        backfill_hourly_statistics_if_empty(&conn).unwrap();
+        conn.execute(
+            "DELETE FROM database_meta WHERE key=?1",
+            [LIFETIME_STATISTICS_INITIALIZED_KEY],
+        )
+        .unwrap();
+        initialize_lifetime_statistics(&conn).unwrap();
+        assert_lifetime_bytes(&conn);
+    }
+
+    #[test]
+    fn first_lifetime_migration_preserves_all_traffic_columns() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.lock().unwrap();
+        seed_hourly_bytes(&conn, 9);
+        conn.execute(
+            "DELETE FROM database_meta WHERE key=?1",
+            [LIFETIME_STATISTICS_INITIALIZED_KEY],
+        )
+        .unwrap();
+        initialize_lifetime_statistics(&conn).unwrap();
+        initialize_lifetime_statistics(&conn).unwrap();
+        assert_lifetime_bytes(&conn);
+    }
+
+    #[test]
+    fn switching_to_lifetime_preserves_only_retained_traffic_bytes() {
+        let db = Database::open_in_memory().unwrap();
+        let mut config = AppConfig {
+            statistics_retention_hours: 24,
+            ..Default::default()
+        };
+        db.save_config(&config).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            seed_hourly_bytes(&conn, 10);
+            seed_hourly_bytes(&conn, (unix_now() / 3600) as i64 - 3);
+        }
+        config.statistics_retention_hours = 0;
+        db.save_config(&config).unwrap();
+        assert_lifetime_bytes(&db.lock().unwrap());
+    }
+
+    #[test]
+    fn blocklist_marker_failure_rolls_back_and_retry_merges_once() {
+        let db = Database::open_in_memory().unwrap();
+        let config = AppConfig::default();
+        db.save_config(&config).unwrap();
+        let filter = &config.filters[0];
+        let tag = config::filter_source_tag(&filter.id);
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "DELETE FROM database_meta WHERE key=?1",
+            [BLOCKLIST_SOURCE_ID_KEY],
+        )
+        .unwrap();
+        for (source, n) in [(&filter.name, 2), (&tag, 3)] {
+            conn.execute("INSERT INTO statistics_hourly(hour, dimension, value, blocked, client_bytes_in) VALUES(1,'blocklist',?1,?2,?2)", params![source,n]).unwrap();
+            conn.execute("INSERT INTO dashboard_summary_stats(scope,dimension,value,blocked,cache_saved_bytes,first_seen_at,last_seen_at) VALUES('all','blocklist',?1,?2,?2,1,1)",params![source,n]).unwrap();
+        }
+        conn.execute("INSERT INTO query_logs(timestamp,domain,blocked,rule_source) VALUES(1,'test.example',1,?1)", [&filter.name]).unwrap();
+        conn.execute_batch("CREATE TEMP TRIGGER fail_marker BEFORE INSERT ON database_meta BEGIN SELECT RAISE(ABORT,'marker'); END").unwrap();
+        assert!(migrate_blocklist_source_to_id(&conn).is_err());
+        let counts = |sql: &str, source: &str| {
+            conn.query_row(sql, [source], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let hourly = "SELECT client_bytes_in FROM statistics_hourly WHERE value=?1";
+        let summary = "SELECT cache_saved_bytes FROM dashboard_summary_stats WHERE value=?1";
+        let logs = "SELECT COUNT(*) FROM query_logs WHERE rule_source=?1";
+        assert_eq!(
+            (
+                counts(hourly, &filter.name),
+                counts(hourly, &tag),
+                counts(summary, &filter.name),
+                counts(logs, &filter.name)
+            ),
+            (2, 3, 2, 1)
+        );
+        assert!(!database_meta_key_exists(&conn, BLOCKLIST_SOURCE_ID_KEY, "marker").unwrap());
+        conn.execute_batch("DROP TRIGGER fail_marker").unwrap();
+        migrate_blocklist_source_to_id(&conn).unwrap();
+        migrate_blocklist_source_to_id(&conn).unwrap();
+        assert_eq!(
+            (
+                counts(hourly, &tag),
+                counts(summary, &tag),
+                counts(logs, &tag)
+            ),
+            (5, 5, 1)
+        );
+    }
+
+    #[test]
+    fn future_database_config_is_rejected_without_rewriting_row() {
+        let db = Database::open_in_memory().unwrap();
+        let raw = format!(
+            r#"{{"schema_version":{},"future_field":"preserve"}}"#,
+            config::CURRENT_CONFIG_SCHEMA_VERSION + 1
+        );
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO app_config(id,value,updated_at) VALUES(1,?1,99)",
+                [&raw],
+            )
+            .unwrap();
+        assert!(db.load_or_default_config().unwrap_err().contains("高于"));
+        assert!(
+            db.save_config(&AppConfig::default())
+                .unwrap_err()
+                .contains("高于")
+        );
+        assert!(
+            init_schema(&db.lock().unwrap())
+                .unwrap_err()
+                .contains("高于")
+        );
+        let saved: String = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM app_config", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, raw);
+    }
+
     #[test]
     fn permanent_statistics_survive_hourly_detail_pruning() {
         let db = Database::open_in_memory().expect("db should open");
@@ -4135,7 +2140,7 @@ mod tests {
             rule_type: None,
             important_overrode: false,
             allowlist_rule: None,
-        traffic: TrafficTotals::default(),
+            traffic: TrafficTotals::default(),
         };
 
         db.insert_query_events(&[QueryPersistenceEntry {
@@ -4143,7 +2148,7 @@ mod tests {
             anonymize_client_ip: false,
             persist_log: true,
             persist_statistics: false,
-        traffic_only: false,
+            traffic_only: false,
         }])
         .expect("log-only event should persist");
         assert_eq!(
@@ -4159,7 +2164,7 @@ mod tests {
             anonymize_client_ip: false,
             persist_log: false,
             persist_statistics: true,
-        traffic_only: false,
+            traffic_only: false,
         }])
         .expect("statistics-only event should persist");
         assert_eq!(
@@ -4197,7 +2202,7 @@ mod tests {
             anonymize_client_ip: false,
             persist_log: true,
             persist_statistics: true,
-        traffic_only: false,
+            traffic_only: false,
         }])
         .expect("combined event should persist");
         db.clear_statistics().expect("statistics should clear");
@@ -4227,7 +2232,7 @@ mod tests {
             anonymize_client_ip: false,
             persist_log: false,
             persist_statistics: true,
-        traffic_only: false,
+            traffic_only: false,
         }])
         .expect("statistics should resume after clearing");
         db.clear_query_logs().expect("query logs should clear");
@@ -5056,12 +3061,12 @@ mod tests {
                     rule_type: None,
                     important_overrode: false,
                     allowlist_rule: None,
-                traffic: TrafficTotals::default(),
+                    traffic: TrafficTotals::default(),
                 },
                 anonymize_client_ip: false,
                 persist_log: true,
                 persist_statistics: true,
-            traffic_only: false,
+                traffic_only: false,
             }])
             .expect("normal write should run WAL maintenance");
         reader.join().expect("concurrent reader should finish");
@@ -5105,7 +3110,7 @@ mod tests {
             rule_type: None,
             important_overrode: false,
             allowlist_rule: None,
-        traffic: TrafficTotals::default(),
+            traffic: TrafficTotals::default(),
         };
 
         db.insert_query_logs(&[(sample("a.example.com"), true)])
@@ -5271,5 +3276,46 @@ mod tests {
 
         drop(writer);
         fs::remove_dir_all(storage_dir).expect("test storage directory should remove");
+    }
+}
+
+#[cfg(test)]
+mod insight_tests {
+    use super::*;
+    #[test]
+    fn client_window_groups_masked_addresses_before_limiting_and_preserves_large_bytes() {
+        let db = Database::open_in_memory().unwrap();
+        let now = unix_now() / 3600;
+        {
+            let conn = db.lock().unwrap();
+            for (ip, age, count) in [
+                ("192.168.1.5", 0, 3),
+                ("192.168.1.8", 1, 5),
+                ("192.168.2.7", 0, 2),
+                ("192.168.2.7", 8, 10),
+            ] {
+                conn.execute("INSERT INTO statistics_hourly(hour,dimension,value,queries,blocked,client_bytes_in,client_bytes_out,upstream_bytes_in,cache_saved_bytes) VALUES(?1,'client',?2,?3,1,9007199254740993,7,100,50)",params![(now-age) as i64,ip,count]).unwrap();
+            }
+        }
+        let (count, rows) = db.client_counts_window(3, false, true, 1).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.ip, "192.168.1.0");
+        assert_eq!(
+            (
+                r.queries,
+                r.blocked,
+                r.client_bytes,
+                r.upstream_bytes,
+                r.cache_saved_bytes
+            ),
+            (8, 2, 18014398509482000, 200, 100)
+        );
+        let (_, rows) = db.client_counts_window(0, false, false, 500).unwrap();
+        assert_eq!(rows[0].queries, 12);
+        let (count, empty) = db.client_counts_window(3, false, true, 0).unwrap();
+        assert_eq!(count, 2);
+        assert!(empty.is_empty());
     }
 }

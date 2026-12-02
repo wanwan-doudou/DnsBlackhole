@@ -1,5 +1,14 @@
+#![cfg_attr(
+    all(
+        feature = "desktop",
+        not(feature = "system-service"),
+        any(target_os = "linux", target_os = "macos")
+    ),
+    allow(dead_code)
+)]
+
 use std::{
-    io::Read,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,7 +18,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::{
+    Url,
+    header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION},
+};
 use serde::Serialize;
 
 use crate::{
@@ -17,7 +29,7 @@ use crate::{
     dns,
 };
 
-const FILTER_DOWNLOAD_BUFFER_SIZE: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 5;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const FILTER_DOWNLOAD_CONCURRENCY: usize = 3;
 const FILTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -158,7 +170,11 @@ where
     F: Fn(&FilterSubscription) -> bool,
     P: FnMut(FilterUpdateProgress),
 {
-    let client = build_download_client(config)?;
+    let downloader = FilterDownloader::new(config, reqwest::Client::builder())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建清单下载运行时失败：{e}"))?;
     let jobs = collect_download_jobs(config, should_update);
     let total = jobs.len();
     let mut updated = 0;
@@ -180,7 +196,8 @@ where
             for _ in 0..worker_count {
                 let outcome_tx = outcome_tx.clone();
                 let jobs = &jobs;
-                let client = &client;
+                let downloader = &downloader;
+                let runtime = &runtime;
                 let next_job = &next_job;
                 scope.spawn(move || {
                     loop {
@@ -191,7 +208,16 @@ where
                         let Some(job) = jobs.get(job_index) else {
                             break;
                         };
-                        let outcome = process_filter_download(data_dir, client, job, max_size_mb);
+                        let Some(outcome) = process_filter_download(
+                            data_dir,
+                            runtime,
+                            downloader,
+                            job,
+                            max_size_mb,
+                            cancelled,
+                        ) else {
+                            break;
+                        };
                         if outcome_tx.send(outcome).is_err() {
                             break;
                         }
@@ -251,72 +277,213 @@ where
     })
 }
 
-fn build_download_client(config: &AppConfig) -> Result<reqwest::blocking::Client, String> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(FILTER_CONNECT_TIMEOUT)
-        .timeout(FILTER_TOTAL_TIMEOUT)
-        .user_agent(concat!("DnsBlackhole/", env!("CARGO_PKG_VERSION")));
-    let proxy_url = match config.filter_proxy_mode {
-        FilterProxyMode::Direct => {
-            builder = builder.no_proxy();
-            None
-        }
-        FilterProxyMode::System => Some(config.filter_system_proxy_url.trim()),
-        FilterProxyMode::Custom => Some(config.filter_proxy_url.trim()),
-    };
-    if let Some(proxy_url) = proxy_url.filter(|url| !url.is_empty()) {
-        let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|error| format!("创建过滤器下载代理失败：{error}"))?;
-        builder = builder.proxy(proxy);
+struct PublicFilterResolver;
+
+impl reqwest::dns::Resolve for PublicFilterResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .collect::<Vec<_>>();
+            checked_addresses(addresses)
+        })
     }
-    builder
-        .build()
-        .map_err(|error| format!("创建下载客户端失败：{error}"))
+}
+
+fn checked_addresses(
+    addresses: Vec<SocketAddr>,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| !public_filter_ip(address.ip()))
+    {
+        return Err("清单直连目标必须全部为公网 IP".into());
+    }
+    // 将已验证的同一组地址直接交给连接器，避免检查后再次解析。
+    Ok(Box::new(addresses.into_iter()))
+}
+
+fn public_filter_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && a != 0
+                && a < 224
+                && !(a == 100 && (64..128).contains(&b))
+                && !(a == 198 && matches!(b, 18 | 19))
+        }
+        IpAddr::V6(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && !ip.is_unique_local()
+                && !ip.is_unicast_link_local()
+                && (ip.segments()[0] & 0xffc0) != 0xfec0
+        }
+    }
+}
+
+struct FilterDownloader {
+    client: reqwest::Client,
+    direct: bool,
+    allow_http: bool,
+}
+
+impl FilterDownloader {
+    fn new(config: &AppConfig, builder: reqwest::ClientBuilder) -> Result<Self, String> {
+        let proxy = match config.filter_proxy_mode {
+            FilterProxyMode::Direct => "",
+            FilterProxyMode::System => config.filter_system_proxy_url.trim(),
+            FilterProxyMode::Custom => config.filter_proxy_url.trim(),
+        };
+        let direct = proxy.is_empty();
+        let mut builder = builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(FILTER_CONNECT_TIMEOUT)
+            .user_agent(concat!("DnsBlackhole/", env!("CARGO_PKG_VERSION")));
+        if direct {
+            builder = builder.dns_resolver(std::sync::Arc::new(PublicFilterResolver));
+        } else {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy).map_err(|e| format!("创建过滤器下载代理失败：{e}"))?,
+            );
+        }
+        Ok(Self {
+            client: builder
+                .build()
+                .map_err(|e| format!("创建下载客户端失败：{e}"))?,
+            direct,
+            allow_http: config.allow_insecure_http,
+        })
+    }
+
+    fn validate_target(&self, url: &Url) -> Result<(), String> {
+        if !(url.scheme() == "https" || self.allow_http && url.scheme() == "http") {
+            return Err("清单目标协议不受允许".into());
+        }
+        let host = url.host_str().ok_or("清单地址缺少主机名")?;
+        if self.direct
+            && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+            && !public_filter_ip(ip)
+        {
+            return Err("清单直连目标必须为公网 IP".into());
+        }
+        Ok(())
+    }
+
+    async fn download(
+        &self,
+        raw: &str,
+        max_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<String, String> {
+        let mut url = Url::parse(raw.trim()).map_err(|e| format!("清单地址无效：{e}"))?;
+        for hop in 0..=MAX_REDIRECTS {
+            self.validate_target(&url)?;
+            let mut response = self
+                .client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(|e| format!("下载失败：{e}"))?;
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_REDIRECTS {
+                    return Err("清单重定向超过 5 次".into());
+                }
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or("清单重定向缺少有效 Location")?;
+                url = url
+                    .join(location)
+                    .map_err(|e| format!("清单重定向地址无效：{e}"))?;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(format!("清单服务器返回错误：{}", response.status()));
+            }
+            validate_filter_response_headers(&response, max_bytes)?;
+            let mut content = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| format!("读取清单内容失败：{e}"))?
+            {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("清单下载已取消".into());
+                }
+                if (content.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                    return Err(format!(
+                        "清单解压后大小超过限制 {} MB",
+                        bytes_to_mb_ceil(max_bytes)
+                    ));
+                }
+                content.extend_from_slice(&chunk);
+            }
+            return Ok(String::from_utf8_lossy(&content).into_owned());
+        }
+        unreachable!("达到重定向上限时已返回")
+    }
+}
+
+async fn wait_for_cancel(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 fn process_filter_download(
     data_dir: &Path,
-    client: &reqwest::blocking::Client,
+    runtime: &tokio::runtime::Runtime,
+    downloader: &FilterDownloader,
     job: &FilterDownloadJob,
     max_size_mb: u32,
-) -> FilterDownloadOutcome {
+    cancelled: &AtomicBool,
+) -> Option<FilterDownloadOutcome> {
     let download_started = Instant::now();
-    let summary = download_filter(client, &job.url, max_size_mb).and_then(|content| {
-        let summary = dns::summarize_rules(&content);
-        config::write_filter_cache(data_dir, &job.id, &content)?;
-        Ok(summary)
-    });
+    let result = runtime.block_on(async {
+        let download =
+            downloader.download(&job.url, u64::from(max_size_mb) * BYTES_PER_MIB, cancelled);
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancelled) => None,
+            result = tokio::time::timeout(FILTER_TOTAL_TIMEOUT, download) =>
+                Some(result.unwrap_or_else(|_| Err("清单下载超时".into()))),
+        }
+    })?;
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let summary = match result {
+        Ok(content) => {
+            let summary = dns::summarize_rules(&content);
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            config::write_filter_cache(data_dir, &job.id, &content).map(|()| summary)
+        }
+        Err(error) => Err(error),
+    };
     let outcome = if summary.is_ok() { "成功" } else { "失败" };
     crate::performance::log_service(
         "远程清单更新",
         &format!("{}（{outcome}）", job.name),
         download_started,
     );
-    FilterDownloadOutcome {
+    Some(FilterDownloadOutcome {
         config_index: job.config_index,
         summary,
-    }
-}
-
-fn download_filter(
-    client: &reqwest::blocking::Client,
-    url: &str,
-    max_size_mb: u32,
-) -> Result<String, String> {
-    let max_bytes = u64::from(max_size_mb) * BYTES_PER_MIB;
-    let mut response = client
-        .get(url)
-        .send()
-        .map_err(|e| format!("下载失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("服务器返回错误：{e}"))?;
-
-    validate_filter_response_headers(&response, max_bytes)?;
-    read_limited_text(&mut response, max_bytes)
+    })
 }
 
 fn validate_filter_response_headers(
-    response: &reqwest::blocking::Response,
+    response: &reqwest::Response,
     max_bytes: u64,
 ) -> Result<(), String> {
     if let Some(content_length) = response.headers().get(CONTENT_LENGTH)
@@ -341,34 +508,6 @@ fn validate_filter_response_headers(
     }
 
     Ok(())
-}
-
-fn read_limited_text(
-    response: &mut reqwest::blocking::Response,
-    max_bytes: u64,
-) -> Result<String, String> {
-    let mut buffer = [0_u8; FILTER_DOWNLOAD_BUFFER_SIZE];
-    let mut content = Vec::new();
-    let mut total = 0_u64;
-
-    loop {
-        let read = response
-            .read(&mut buffer)
-            .map_err(|e| format!("读取清单内容失败：{e}"))?;
-        if read == 0 {
-            break;
-        }
-        total = total.saturating_add(read as u64);
-        if total > max_bytes {
-            return Err(format!(
-                "清单解压后大小超过限制 {} MB",
-                bytes_to_mb_ceil(max_bytes)
-            ));
-        }
-        content.extend_from_slice(&buffer[..read]);
-    }
-
-    Ok(String::from_utf8_lossy(&content).into_owned())
 }
 
 fn is_allowed_filter_content_type(content_type: &str) -> bool {
@@ -414,6 +553,199 @@ mod tests {
         }
     }
 
+    fn read_headers(stream: &std::net::TcpStream) {
+        use std::io::{BufRead, BufReader};
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+    }
+
+    fn fixture_downloader(address: std::net::SocketAddr) -> super::FilterDownloader {
+        let config = AppConfig {
+            allow_insecure_http: true,
+            filter_proxy_mode: crate::config::FilterProxyMode::Direct,
+            ..Default::default()
+        };
+        // 仅给起始测试主机固定地址，后续跳转仍走生产校验。
+        super::FilterDownloader::new(
+            &config,
+            reqwest::Client::builder().resolve("fixture.test", address),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn direct_subscriptions_reject_private_literals_and_mixed_dns_answers() {
+        let config = AppConfig::default();
+        let downloader = super::FilterDownloader::new(&config, reqwest::Client::builder()).unwrap();
+        for host in [
+            "127.0.0.1",
+            "10.1.1.1",
+            "169.254.3.4",
+            "0.0.0.0",
+            "224.0.0.1",
+            "[::1]",
+            "[::]",
+            "[ff02::1]",
+            "[fe80::1]",
+            "[fd00::3]",
+            "[::ffff:192.168.1.1]",
+        ] {
+            let url = reqwest::Url::parse(&format!("https://{host}/list")).unwrap();
+            assert!(downloader.validate_target(&url).is_err(), "{host}");
+        }
+        let public = "1.1.1.1:443".parse().unwrap();
+        assert!(
+            super::checked_addresses(vec![public, "192.168.0.1:443".parse().unwrap()]).is_err()
+        );
+        assert!(super::checked_addresses(vec![]).is_err());
+        assert_eq!(
+            super::checked_addresses(vec![public])
+                .unwrap()
+                .collect::<Vec<_>>(),
+            [public]
+        );
+        let source = reqwest::Url::parse("https://list.example/rules").unwrap();
+        for target in [
+            "http://list.example/rules",
+            "file:///rules",
+            "ftp://list.example/rules",
+        ] {
+            assert!(
+                downloader
+                    .validate_target(&source.join(target).unwrap())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn subscription_redirect_to_loopback_is_rejected_before_connect() {
+        use std::{io::Write, net::TcpListener, sync::atomic::AtomicBool, thread};
+        let initial = TcpListener::bind("127.0.0.1:0").unwrap();
+        let forbidden = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = initial.local_addr().unwrap();
+        let target = forbidden.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = initial.accept().unwrap();
+            read_headers(&stream);
+            write!(stream,"HTTP/1.1 302 Found\r\nLocation: http://{target}/list\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let url = format!("http://fixture.test:{}/start", address.port());
+        let error = runtime
+            .block_on(fixture_downloader(address).download(&url, 1024, &AtomicBool::new(false)))
+            .unwrap_err();
+        assert!(error.contains("公网"), "{error}");
+        server.join().unwrap();
+        forbidden.set_nonblocking(true).unwrap();
+        assert_eq!(
+            forbidden.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn subscription_allows_five_relative_redirects_and_refuses_sixth() {
+        use std::{io::Write, net::TcpListener, sync::atomic::AtomicBool, thread};
+        for redirects in [5, 6] {
+            let initial = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = initial.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                for hop in 0..=5 {
+                    let (mut stream, _) = initial.accept().unwrap();
+                    read_headers(&stream);
+                    if hop < redirects {
+                        write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: /list/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",hop+1).unwrap();
+                    } else {
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                    }
+                }
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let url = format!("http://fixture.test:{}/start", address.port());
+            let result = runtime.block_on(fixture_downloader(address).download(
+                &url,
+                1024,
+                &AtomicBool::new(false),
+            ));
+            if redirects == 5 {
+                assert_eq!(result.unwrap(), "ok");
+            } else {
+                assert!(result.unwrap_err().contains("5 次"));
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelling_stalled_filter_body_keeps_cached_rules_and_metadata() {
+        use std::{
+            io::Write,
+            net::TcpListener,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            },
+            thread,
+            time::Duration,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started, reading) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_headers(&stream);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10000\r\n\r\nold").unwrap();
+            started.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(8));
+        });
+        let mut config = AppConfig {
+            allow_insecure_http: true,
+            filter_proxy_mode: crate::config::FilterProxyMode::Custom,
+            filter_proxy_url: format!("http://{address}"),
+            filters: vec![filter_with("fixture", true)],
+            ..Default::default()
+        };
+        config.filters[0].url = "http://fixture.test/list".into();
+        let dir = tempfile::tempdir().unwrap();
+        crate::config::write_filter_cache(dir.path(), "fixture", "old rules").unwrap();
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let download = scope
+                .spawn(|| super::update_enabled_filters(dir.path(), &mut config, &cancel, |_| {}));
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancel.store(true, Ordering::Release);
+            let report = download.join().unwrap().unwrap();
+            assert_eq!((report.updated, report.failed, report.cancelled), (0, 0, 1));
+            release.send(()).expect("取消应在服务端关闭响应前完成");
+        });
+        assert_eq!(config.filters[0].last_updated, None);
+        assert_eq!(config.filters[0].last_error, None);
+        assert_eq!(
+            crate::config::read_filter_cache(dir.path(), "fixture")
+                .unwrap()
+                .as_deref(),
+            Some("old rules")
+        );
+        server.join().unwrap();
+    }
+
     #[test]
     fn selected_update_only_downloads_chosen_enabled_filters() {
         let config = AppConfig {
@@ -426,9 +758,8 @@ mod tests {
         };
         let chosen = ["b".to_string(), "c".to_string()];
 
-        let jobs = collect_download_jobs(&config, |filter| {
-            chosen.iter().any(|id| id == &filter.id)
-        });
+        let jobs =
+            collect_download_jobs(&config, |filter| chosen.iter().any(|id| id == &filter.id));
 
         // 选中但未启用的 c 不下载，没选中的 a 也不动。
         assert_eq!(jobs.len(), 1);

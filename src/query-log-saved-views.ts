@@ -10,9 +10,21 @@ export type SavedQueryLogView = {
   query: QueryLogQuery;
 };
 
-export function loadSavedQueryLogViews(storage: Storage = window.localStorage): SavedQueryLogView[] {
+function safeDefaultStorage(): Storage | null {
   try {
-    const raw = storage.getItem(STORAGE_KEY);
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadSavedQueryLogViews(storage?: Storage | null): SavedQueryLogView[] {
+  try {
+    const target = storage === undefined ? safeDefaultStorage() : storage;
+    if (!target) {
+      return [];
+    }
+    const raw = target.getItem(STORAGE_KEY);
     if (!raw) {
       return [];
     }
@@ -28,9 +40,23 @@ export function loadSavedQueryLogViews(storage: Storage = window.localStorage): 
 
 export function persistSavedQueryLogViews(
   views: SavedQueryLogView[],
-  storage: Storage = window.localStorage,
+  storage?: Storage | null,
 ): void {
-  storage.setItem(STORAGE_KEY, JSON.stringify(views.slice(0, MAX_SAVED_VIEWS)));
+  try {
+    const target = storage === undefined ? safeDefaultStorage() : storage;
+    target?.setItem(STORAGE_KEY, JSON.stringify(views.slice(0, MAX_SAVED_VIEWS)));
+  } catch {
+    // 浏览器禁用本地存储时静默降级为会话内存态
+  }
+}
+
+export function clearSavedQueryLogViews(storage?: Storage | null): void {
+  try {
+    const target = storage === undefined ? safeDefaultStorage() : storage;
+    target?.removeItem(STORAGE_KEY);
+  } catch {
+    // 存储不可用时忽略
+  }
 }
 
 export function upsertSavedQueryLogView(

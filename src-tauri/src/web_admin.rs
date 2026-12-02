@@ -231,6 +231,14 @@ fn router(state: WebState) -> Router {
 
 fn admin_routes() -> Router<WebState> {
     Router::new()
+        .route("/api/v1/admin/platform", get(get_platform_info))
+        .route(
+            "/api/v1/admin/health/protection",
+            get(get_protection_health),
+        )
+        .route("/api/v1/admin/clients/insights", post(get_client_insights))
+        .route("/api/v1/admin/diagnostics/trace", post(diagnose_dns))
+        .route("/api/v1/admin/presets", get(get_preset_catalog))
         .route("/api/v1/admin/version", get(version))
         .route("/api/v1/admin/config", get(get_config).put(save_config))
         .route("/api/v1/admin/config/import", post(import_config))
@@ -323,18 +331,24 @@ async fn require_authentication(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let cookie = header_text(request.headers(), COOKIE);
-    match web_auth::authorize(&state.core, cookie.as_deref()) {
+    match authorize_request(&state.core, request.headers()) {
         AuthOutcome::Authorized => next.run(request).await,
         AuthOutcome::Rejected(failure) => ApiError::from(failure).into_response(),
     }
 }
 
+fn authorize_request(core: &AppState, headers: &HeaderMap) -> AuthOutcome {
+    let cookie = headers.get(COOKIE).and_then(|value| value.to_str().ok());
+    let background = headers
+        .get("x-dnsblackhole-background")
+        .is_some_and(|value| value == "1");
+    web_auth::authorize(core, cookie, !background)
+}
+
 /// 首屏用它决定进首次设置页、登录页还是直接进后台。免认证。
 async fn auth_state(State(state): State<WebState>, headers: HeaderMap) -> ApiResult<Response> {
     state.request_security.validate(&headers, false)?;
-    let cookie = header_text(&headers, COOKIE);
-    let outcome = web_auth::authorize(&state.core, cookie.as_deref());
+    let outcome = authorize_request(&state.core, &headers);
     let (configured, authenticated) = match &outcome {
         AuthOutcome::Authorized => (true, true),
         AuthOutcome::Rejected(AuthFailure::SetupRequired) => (false, false),
@@ -479,6 +493,35 @@ macro_rules! mutation_handler {
     };
 }
 
+read_handler!(get_protection_health, "get_protection_health", Value::Null);
+read_handler!(get_preset_catalog, "get_preset_catalog", Value::Null);
+async fn get_platform_info(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    state.request_security.validate(&headers, false)?;
+    let p = tokio::task::spawn_blocking(|| crate::platform::platform_info(true))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(ApiError::internal)?;
+    Ok(Json(p).into_response())
+}
+async fn get_client_insights(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(params): Json<Value>,
+) -> ApiResult<Response> {
+    state.request_security.validate(&headers, true)?;
+    dispatch(&state, "get_client_insights", params).await
+}
+async fn diagnose_dns(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(params): Json<Value>,
+) -> ApiResult<Response> {
+    state.request_security.validate(&headers, true)?;
+    dispatch(&state, "diagnose_dns", params).await
+}
 read_handler!(get_config, "get_config", Value::Null);
 // api.ts 的 WEB_ROUTES 一直有这条，但 router 里漏了，Web 模式下「数据存储」占用一直是 404
 read_handler!(get_storage_info, "get_storage_info", Value::Null);
@@ -712,6 +755,222 @@ fn rename_field(value: &mut Value, from: &str, to: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestServer {
+        _temp: tempfile::TempDir,
+        core: Arc<AppState>,
+        shutdown: Arc<AtomicBool>,
+        server: Option<WebAdminHandle>,
+        origin: String,
+        token: String,
+        client: reqwest::blocking::Client,
+    }
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            self.server.take().unwrap().join();
+        }
+    }
+    fn test_server() -> TestServer {
+        use crate::database::Database;
+        let temp = tempfile::tempdir().unwrap();
+        let saved = AppConfig {
+            enabled: false,
+            listen_host: "127.0.0.1".into(),
+            listen_port: 5353,
+            ..Default::default()
+        };
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.save_config(&saved).unwrap();
+        let core = Arc::new(AppState::new(
+            saved,
+            db,
+            temp.path().into(),
+            temp.path().into(),
+        ));
+        let password = "fixture-password";
+        web_auth::set_password_locally(&core, password, web_auth::PasswordOrigin::LocalCli)
+            .unwrap();
+        let token = web_auth::login(&core, std::net::Ipv4Addr::LOCALHOST.into(), password).unwrap();
+
+        let address = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server = start(
+            Arc::clone(&core),
+            &address.to_string(),
+            Arc::clone(&shutdown),
+        )
+        .unwrap();
+        let origin = format!("http://{address}");
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap();
+        TestServer {
+            _temp: temp,
+            core,
+            shutdown,
+            server: Some(server),
+            origin,
+            token,
+            client,
+        }
+    }
+
+    #[test]
+    fn authenticated_config_route_rejects_future_schema_and_preserves_legacy_omissions() {
+        use crate::config::CURRENT_CONFIG_SCHEMA_VERSION;
+        let server = test_server();
+        let TestServer {
+            core,
+            client,
+            origin,
+            token,
+            ..
+        } = &server;
+        let put = |body: Value| {
+            client
+                .put(format!("{origin}/api/v1/admin/config"))
+                .header("origin", origin.as_str())
+                .header("cookie", format!("{}={token}", web_auth::SESSION_COOKIE))
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .and_then(|response| Ok((response.status(), response.text()?)))
+        };
+        let future = put(
+            json!({"schema_version": CURRENT_CONFIG_SCHEMA_VERSION + 1, "listen_port":"invalid"}),
+        );
+        let legacy = put(json!({"schema_version": 8, "blacklist":"||web-save.example^"}));
+        let (status, error) = future.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.contains("高于当前支持的版本"), "{error}");
+        assert_eq!(legacy.unwrap().0, StatusCode::OK);
+        let current = core.database.load_config().unwrap().unwrap();
+        assert_eq!(current.blacklist, "||web-save.example^");
+        assert_eq!(current.listen_port, 5353);
+        assert!(!current.enabled);
+    }
+
+    #[test]
+    fn background_polls_expire_at_the_last_interaction_and_return_401() {
+        let server = test_server();
+        let idle = Duration::from_secs(
+            u64::from(
+                server
+                    .core
+                    .current_config()
+                    .unwrap()
+                    .web_admin_session_idle_minutes,
+            ) * 60,
+        );
+        let half = idle / 2;
+        let cookie = format!("{}={}", web_auth::SESSION_COOKIE, server.token);
+        let get = |path: &str| {
+            server
+                .client
+                .get(format!("{}/api/v1/admin/{path}", server.origin))
+                .header("cookie", &cookie)
+        };
+        let poll = |path: &str| {
+            get(path)
+                .header("X-DnsBlackhole-Background", "1")
+                .send()
+                .unwrap()
+        };
+        let advance = || server.core.web_auth.age_sessions(half);
+
+        advance();
+        assert_eq!(get("status").send().unwrap().status(), StatusCode::OK);
+        advance();
+        assert_eq!(poll("health/protection").status(), StatusCode::OK);
+        let logs = server
+            .client
+            .post(format!("{}/api/v1/admin/query-logs/search", server.origin))
+            .header("origin", &server.origin)
+            .header("cookie", &cookie)
+            .header("X-DnsBlackhole-Background", "1")
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .unwrap();
+        assert_eq!(logs.status(), StatusCode::OK);
+        advance();
+        let expired = poll("status");
+        assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+        let error: Value = serde_json::from_str(&expired.text().unwrap()).unwrap();
+        assert_eq!(error["code"], "unauthenticated");
+        assert_eq!(
+            get("status").send().unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn new_admin_routes_require_sessions_and_serve_the_locked_dtos() {
+        let server = test_server();
+        let cases = [
+            ("platform", None, "runtime_kind", json!("web_admin")),
+            ("health/protection", None, "dns_running", json!(false)),
+            ("presets", None, "filters", Value::Null),
+            (
+                "clients/insights",
+                Some(json!({"limit": 8})),
+                "clients",
+                json!([]),
+            ),
+            (
+                "diagnostics/trace",
+                Some(json!({"domain":"192.168.1.7","queryType":"PTR","mode":"preview"})),
+                "normalized_domain",
+                json!("7.1.168.192.in-addr.arpa"),
+            ),
+        ];
+        for (route, body, field, expected) in cases {
+            let url = format!("{}/api/v1/admin/{route}", server.origin);
+            let request = || match &body {
+                Some(body) => server
+                    .client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .header("origin", &server.origin)
+                    .body(body.to_string()),
+                None => server.client.get(&url),
+            };
+            assert_eq!(
+                request().send().unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+                "{route}"
+            );
+            let reply = request()
+                .header(
+                    "cookie",
+                    format!("{}={}", web_auth::SESSION_COOKIE, server.token),
+                )
+                .send()
+                .unwrap();
+            let status = reply.status();
+            let payload = reply.text().unwrap();
+            assert_eq!(status, StatusCode::OK, "{route}: {payload}");
+            let payload: Value = serde_json::from_str(&payload).unwrap();
+            if route == "presets" {
+                assert!(
+                    payload[field]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|f| f["url"].as_str().unwrap().starts_with("https://"))
+                );
+                assert!(!payload["upstreams"].as_array().unwrap().is_empty());
+            } else {
+                assert_eq!(payload[field], expected, "{route}");
+            }
+        }
+    }
 
     #[test]
     fn host_parser_supports_ipv4_ipv6_and_names() {

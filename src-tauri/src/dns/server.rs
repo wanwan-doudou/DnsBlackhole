@@ -56,7 +56,31 @@ const DNS_MIN_WORKERS: usize = 4;
 const DNS_MAX_WORKERS: usize = 32;
 const DNS_CACHE_SHARDS: usize = 64;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ClearQueryData {
+    Logs,
+    Statistics,
+}
+
+impl ClearQueryData {
+    pub(crate) fn clear(self, database: &Database) -> Result<(), String> {
+        match self {
+            Self::Logs => database.clear_query_logs(),
+            Self::Statistics => database.clear_statistics(),
+        }
+    }
+}
+
+// 热路径上的每个查询直接存入有界队列，避免为低频的清库消息给每个查询增加堆分配。
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum QueryWriteMessage {
+    Event(QueryPersistenceEntry),
+    Clear(ClearQueryData, mpsc::Sender<Result<(), String>>),
+}
+
 pub struct DnsServer {
+    workers: std::sync::Weak<DnsWorkerContext>,
+    persistence_sender: Option<mpsc::SyncSender<QueryWriteMessage>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     cache: Option<Arc<DnsCacheStore>>,
@@ -154,7 +178,7 @@ impl DnsServer {
         crate::performance::log_service("DNS 服务实例", "监听端口绑定", listener_started);
 
         let threads_started = Instant::now();
-        reset_stats(&stats);
+        reset_stats(&stats, anonymize_client_ip);
         // reset_stats 会清空内存队列，这里把落盘的历史安全事件放回去，
         // 让「安全防护」页在重启后仍能显示既有记录。
         super::security_events::restore_persisted_security_events(
@@ -202,7 +226,7 @@ impl DnsServer {
             dns_cache: dns_cache.clone(),
             dns_cache_config,
             pending_queries: Arc::new(PendingQueries::new(PENDING_QUERY_SHARDS)),
-            persistence_sender,
+            persistence_sender: persistence_sender.clone(),
             query_log_enabled,
             statistics_enabled,
             anonymize_client_ip,
@@ -255,6 +279,8 @@ impl DnsServer {
         }
 
         let server = Self {
+            workers: Arc::downgrade(&worker_context),
+            persistence_sender,
             stop,
             threads,
             cache: dns_cache,
@@ -266,6 +292,35 @@ impl DnsServer {
         Ok(server)
     }
 
+    pub(crate) fn clear_persisted(
+        &self,
+        database: &Database,
+        target: ClearQueryData,
+    ) -> Result<(), String> {
+        let Some(sender) = &self.persistence_sender else {
+            return target.clear(database);
+        };
+        let (reply, result) = mpsc::channel();
+        sender
+            .send(QueryWriteMessage::Clear(target, reply))
+            .map_err(|_| "查询数据写入队列已关闭".to_string())?;
+        result
+            .recv()
+            .map_err(|_| "查询数据写入线程已退出".to_string())?
+    }
+
+    pub(crate) fn trace_upstreams(&self) -> Option<super::trace::TraceUpstreams> {
+        let workers = self.workers.upgrade()?;
+        Some(super::trace::TraceUpstreams {
+            primary: workers.upstream_servers.clone(),
+            fallback: workers.fallback_upstream_servers.clone(),
+            routes: workers.upstream_routes.clone(),
+        })
+    }
+
+    pub(crate) fn cache_handle(&self) -> Option<Arc<DnsCacheStore>> {
+        self.cache.clone()
+    }
     pub fn clear_cache(&self) -> Result<(), String> {
         if let Some(cache) = &self.cache {
             cache.clear();
@@ -298,6 +353,7 @@ impl DnsServer {
 
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.persistence_sender.take();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -434,41 +490,46 @@ fn dns_worker_queue_capacity(worker_count: usize) -> usize {
 
 fn spawn_query_log_writer(
     database: Arc<Database>,
-    receiver: mpsc::Receiver<QueryPersistenceEntry>,
+    receiver: mpsc::Receiver<QueryWriteMessage>,
 ) -> JoinHandle<()> {
     thread::spawn(move || run_query_log_writer(database, receiver, |_, _| {}))
 }
 
 fn run_query_log_writer(
     database: Arc<Database>,
-    receiver: mpsc::Receiver<QueryPersistenceEntry>,
+    receiver: mpsc::Receiver<QueryWriteMessage>,
     mut observe_flush: impl FnMut(usize, Duration),
 ) {
     let mut batch = Vec::with_capacity(QUERY_LOG_BATCH_SIZE);
 
-    while let Ok(message) = receiver.recv() {
-        let batch_started = Instant::now();
-        let deadline = batch_started + QUERY_LOG_BATCH_WAIT_TIMEOUT;
-        batch.push(message);
-
-        while batch.len() < QUERY_LOG_BATCH_SIZE {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
+    while let Ok(first) = receiver.recv() {
+        let started = Instant::now();
+        let deadline = started + QUERY_LOG_BATCH_WAIT_TIMEOUT;
+        let mut message = first;
+        let barrier = loop {
+            match message {
+                QueryWriteMessage::Event(entry) => batch.push(entry),
+                QueryWriteMessage::Clear(target, reply) => break Some((target, reply)),
             }
-            match receiver.recv_timeout(remaining) {
-                Ok(message) => batch.push(message),
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            if batch.len() == QUERY_LOG_BATCH_SIZE || Instant::now() >= deadline {
+                break None;
             }
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(next) => message = next,
+                Err(_) => break None,
+            }
+        };
+        let result = database.insert_query_events(&batch);
+        if !batch.is_empty() {
+            observe_flush(batch.len(), started.elapsed());
+            batch.clear();
         }
-
-        let batch_size = batch.len();
-        if let Err(error) = database.insert_query_events(&batch) {
+        if let Some((target, reply)) = barrier {
+            // 旧批次、删除和下一批写入在同一消费者上依次执行。
+            let _ = reply.send(result.and_then(|()| target.clear(&database)));
+        } else if let Err(error) = result {
             eprintln!("{error}");
         }
-        observe_flush(batch_size, batch_started.elapsed());
-        batch.clear();
     }
 }
 
@@ -580,7 +641,7 @@ impl Drop for TcpConnectionSlot {
 
 fn try_acquire_tcp_connection_slot(active_connections: &AtomicUsize) -> bool {
     active_connections
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
             (current < TCP_MAX_CONNECTIONS).then_some(current + 1)
         })
         .is_ok()
@@ -848,13 +909,55 @@ mod tests {
                 rule_type: None,
                 important_overrode: false,
                 allowlist_rule: None,
-            traffic: TrafficTotals::default(),
+                traffic: TrafficTotals::default(),
             },
             anonymize_client_ip: false,
             persist_log: true,
             persist_statistics: false,
-        traffic_only: false,
+            traffic_only: false,
         }
+    }
+
+    #[test]
+    fn clear_barriers_order_both_tables_and_acknowledge_before_later_batches() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (tx, rx) = mpsc::sync_channel(8);
+        let writer = spawn_query_log_writer(Arc::clone(&db), rx);
+        let send = |domain: &str| {
+            let mut entry = persistence_entry();
+            entry.entry.domain = domain.into();
+            entry.persist_statistics = true;
+            tx.send(QueryWriteMessage::Event(entry)).unwrap();
+        };
+        let clear = |target| {
+            let (reply, result) = mpsc::channel();
+            tx.send(QueryWriteMessage::Clear(target, reply)).unwrap();
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        };
+        for _ in 0..QUERY_LOG_BATCH_SIZE + 3 {
+            send("old.example");
+        }
+        clear(ClearQueryData::Logs);
+        assert_eq!(db.query_logs(24, "all", "", 1, 100).unwrap().total, 0);
+        assert_eq!(
+            db.log_stats(0).unwrap().queries,
+            (QUERY_LOG_BATCH_SIZE + 3) as u64
+        );
+        send("middle.example");
+        clear(ClearQueryData::Statistics);
+        assert_eq!(db.log_stats(0).unwrap().queries, 0);
+        assert_eq!(db.query_logs(24, "all", "", 1, 100).unwrap().total, 1);
+        send("new.example");
+        drop(tx);
+        writer.join().unwrap();
+        assert_eq!(
+            db.log_stats(0).unwrap().query_domains.get("new.example"),
+            Some(&1)
+        );
+        assert_eq!(db.query_logs(24, "all", "", 1, 100).unwrap().total, 2);
     }
 
     #[test]
@@ -867,7 +970,9 @@ mod tests {
         let producer = thread::spawn(move || {
             let mut sent = 0;
             loop {
-                sender.send(persistence_entry()).unwrap();
+                sender
+                    .send(QueryWriteMessage::Event(persistence_entry()))
+                    .unwrap();
                 sent += 1;
                 if sent == 1 {
                     ready_tx.send(()).unwrap();
@@ -909,7 +1014,9 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let writer = spawn_query_log_writer(Arc::clone(&database), receiver);
         for _ in 0..QUERY_LOG_BATCH_SIZE + 3 {
-            sender.send(persistence_entry()).unwrap();
+            sender
+                .send(QueryWriteMessage::Event(persistence_entry()))
+                .unwrap();
         }
         drop(sender);
         writer.join().unwrap();
@@ -924,7 +1031,9 @@ mod tests {
         let database = Arc::new(Database::open_in_memory().unwrap());
         let (sender, receiver) = mpsc::channel();
         let writer = spawn_query_log_writer(Arc::clone(&database), receiver);
-        sender.send(persistence_entry()).unwrap();
+        sender
+            .send(QueryWriteMessage::Event(persistence_entry()))
+            .unwrap();
 
         let started = Instant::now();
         while database
@@ -1264,7 +1373,9 @@ mod tests {
 
         const STEADY_EVENTS: usize = 100;
         for _ in 0..STEADY_EVENTS {
-            steady_sender.send(persistence_entry()).unwrap();
+            steady_sender
+                .send(QueryWriteMessage::Event(persistence_entry()))
+                .unwrap();
             thread::sleep(Duration::from_millis(20));
         }
         drop(steady_sender);
@@ -1366,7 +1477,9 @@ mod tests {
         const BURST_EVENTS: usize = 20_000;
         let burst_started = Instant::now();
         for _ in 0..BURST_EVENTS {
-            burst_sender.send(persistence_entry()).unwrap();
+            burst_sender
+                .send(QueryWriteMessage::Event(persistence_entry()))
+                .unwrap();
         }
         drop(burst_sender);
         burst_writer.join().unwrap();
@@ -1571,6 +1684,8 @@ mod tests {
             thread::yield_now();
         }
         let server = DnsServer {
+            workers: Default::default(),
+            persistence_sender: None,
             stop: Arc::new(AtomicBool::new(false)),
             threads: vec![finished_thread],
             security_event_writer: None,
@@ -1649,6 +1764,48 @@ mod tests {
     }
 
     #[test]
+    fn disabled_persistence_counts_real_udp_bytes_with_anonymous_client() {
+        let port = available_local_port();
+        let config = AppConfig {
+            listen_host: "127.0.0.1".into(),
+            listen_port: port,
+            listen_ipv6: false,
+            upstream_dns: "127.0.0.1:9".into(),
+            fallback_dns: String::new(),
+            query_log_enabled: false,
+            statistics_enabled: false,
+            anonymize_client_ip: true,
+            ..Default::default()
+        };
+        let stats = Arc::new(Mutex::new(DnsStats::default()));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let query = example_a_query();
+        let domain = parse_question(&query).unwrap().domain;
+        let server = DnsServer::start(
+            config,
+            &format!("||{domain}^"),
+            Arc::clone(&stats),
+            Arc::clone(&db),
+        )
+        .unwrap();
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client.send_to(&query, (Ipv4Addr::LOCALHOST, port)).unwrap();
+        let response = client.recv(&mut [0; 512]).unwrap();
+        server.stop();
+        let stats = stats.lock().unwrap();
+        let total = (query.len() + response) as u64;
+        assert_eq!(stats.domain_traffic[&domain], total);
+        assert_eq!(stats.client_requests.get("127.0.0.0"), Some(&1));
+        assert_eq!(stats.client_blocked.get("127.0.0.0"), Some(&1));
+        assert_eq!(stats.client_traffic.get("127.0.0.0"), Some(&total));
+        assert!(!stats.client_traffic.contains_key("127.0.0.1"));
+        assert_eq!(db.log_stats(0).unwrap().queries, 0);
+    }
+
+    #[test]
     fn blocked_query_records_real_client_packet_bytes() {
         let port = available_local_port();
         let config = AppConfig {
@@ -1691,8 +1848,7 @@ mod tests {
             "上行应等于客户端实际发出的报文长度"
         );
         assert_eq!(
-            traffic.client_bytes_out,
-            response_len as u64,
+            traffic.client_bytes_out, response_len as u64,
             "下行应等于客户端实际收到的报文长度"
         );
         assert_eq!(traffic.upstream_bytes_out, 0, "拦截不应产生上游流量");
@@ -1740,7 +1896,10 @@ mod tests {
         assert_eq!(snapshot.invalid_query_total, 1);
         assert_eq!(snapshot.dropped_udp_total, 1);
         // 界面的错误 toast 读的是 last_error，这两条断言就是"不再误报故障"的回归护栏。
-        assert!(snapshot.last_error.is_none(), "客户端不合规不应记为本机故障");
+        assert!(
+            snapshot.last_error.is_none(),
+            "客户端不合规不应记为本机故障"
+        );
         assert_eq!(snapshot.failed, 0);
         assert_eq!(snapshot.access_denied_total, 0);
         assert!(snapshot.security_events.iter().any(|event| {

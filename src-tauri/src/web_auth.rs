@@ -234,6 +234,14 @@ impl WebAuthState {
             rate_limit: Mutex::new(RateLimitState::default()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn age_sessions(&self, elapsed: Duration) {
+        for session in self.sessions.lock().unwrap().iter_mut() {
+            session.created_at -= elapsed;
+            session.last_seen_at -= elapsed;
+        }
+    }
 }
 
 /// 中间件的判定结果。
@@ -243,8 +251,12 @@ pub(crate) enum AuthOutcome {
     Rejected(AuthFailure),
 }
 
-/// 判断一个请求能否访问管理接口，通过时顺带刷新会话的空闲计时。
-pub(crate) fn authorize(state: &AppState, cookie_header: Option<&str>) -> AuthOutcome {
+/// 后台轮询同样校验会话，但只有用户操作才刷新空闲计时。
+pub(crate) fn authorize(
+    state: &AppState,
+    cookie_header: Option<&str>,
+    touch_idle: bool,
+) -> AuthOutcome {
     match credential_hash(state) {
         Ok(None) => return AuthOutcome::Rejected(AuthFailure::SetupRequired),
         Ok(Some(_)) => {}
@@ -253,7 +265,7 @@ pub(crate) fn authorize(state: &AppState, cookie_header: Option<&str>) -> AuthOu
     let Some(token) = cookie_header.and_then(session_token_from_cookies) else {
         return AuthOutcome::Rejected(AuthFailure::Unauthenticated);
     };
-    if touch_session(state, &token_key(&token)) {
+    if validate_session(state, &token_key(&token), touch_idle) {
         AuthOutcome::Authorized
     } else {
         AuthOutcome::Rejected(AuthFailure::Unauthenticated)
@@ -685,12 +697,12 @@ fn issue_session(state: &AppState) -> Result<String, AuthFailure> {
     Ok(token)
 }
 
-fn touch_session(state: &AppState, key: &[u8; 32]) -> bool {
+fn validate_session(state: &AppState, key: &[u8; 32], touch_idle: bool) -> bool {
     let idle = idle_timeout(state);
-    let now = Instant::now();
     let Ok(mut sessions) = state.web_auth.sessions.lock() else {
         return false;
     };
+    let now = Instant::now();
     prune_sessions(&mut sessions, idle, now);
     let mut matched = None;
     // 不提前 break：命中与否的耗时不随 token 内容变化。
@@ -701,7 +713,9 @@ fn touch_session(state: &AppState, key: &[u8; 32]) -> bool {
     }
     match matched {
         Some(index) => {
-            sessions[index].last_seen_at = now;
+            if touch_idle {
+                sessions[index].last_seen_at = now;
+            }
             true
         }
         None => false,
@@ -742,8 +756,8 @@ fn active_session_count(state: &AppState) -> usize {
 
 fn prune_sessions(sessions: &mut Vec<SessionEntry>, idle: Duration, now: Instant) {
     sessions.retain(|session| {
-        now.duration_since(session.created_at) <= SESSION_ABSOLUTE_LIFETIME
-            && now.duration_since(session.last_seen_at) <= idle
+        now.duration_since(session.created_at) < SESSION_ABSOLUTE_LIFETIME
+            && now.duration_since(session.last_seen_at) < idle
     });
 }
 
@@ -978,7 +992,7 @@ mod tests {
     fn rejects_everything_until_password_is_configured() {
         let state = test_state();
         assert_eq!(
-            authorize(&state, None),
+            authorize(&state, None, true),
             AuthOutcome::Rejected(AuthFailure::SetupRequired)
         );
         assert_eq!(
@@ -992,7 +1006,10 @@ mod tests {
         let state = test_state();
         let token = setup_password(&state, client(), "correct-horse").expect("首次设置应成功");
         let cookie = format!("{SESSION_COOKIE}={token}");
-        assert_eq!(authorize(&state, Some(&cookie)), AuthOutcome::Authorized);
+        assert_eq!(
+            authorize(&state, Some(&cookie), true),
+            AuthOutcome::Authorized
+        );
 
         // 已设置密码后不能再走首次设置
         assert_eq!(
@@ -1002,13 +1019,13 @@ mod tests {
 
         logout(&state, Some(&cookie));
         assert_eq!(
-            authorize(&state, Some(&cookie)),
+            authorize(&state, Some(&cookie), true),
             AuthOutcome::Rejected(AuthFailure::Unauthenticated)
         );
 
         let second = login(&state, client(), "correct-horse").expect("登录应成功");
         assert_eq!(
-            authorize(&state, Some(&format!("{SESSION_COOKIE}={second}"))),
+            authorize(&state, Some(&format!("{SESSION_COOKIE}={second}")), true),
             AuthOutcome::Authorized
         );
     }
@@ -1149,13 +1166,13 @@ mod tests {
         assert_eq!(active_session_count(&state), MAX_SESSIONS);
         let oldest = &tokens[0];
         assert_eq!(
-            authorize(&state, Some(&format!("{SESSION_COOKIE}={oldest}"))),
+            authorize(&state, Some(&format!("{SESSION_COOKIE}={oldest}")), true),
             AuthOutcome::Rejected(AuthFailure::Unauthenticated),
             "最旧的会话应已被淘汰"
         );
         let newest = tokens.last().expect("应有会话");
         assert_eq!(
-            authorize(&state, Some(&format!("{SESSION_COOKIE}={newest}"))),
+            authorize(&state, Some(&format!("{SESSION_COOKIE}={newest}")), true),
             AuthOutcome::Authorized
         );
     }
@@ -1175,11 +1192,11 @@ mod tests {
         )
         .expect("修改密码应成功");
         assert_eq!(
-            authorize(&state, Some(&second_cookie)),
+            authorize(&state, Some(&second_cookie), true),
             AuthOutcome::Authorized
         );
         assert_eq!(
-            authorize(&state, Some(&format!("{SESSION_COOKIE}={first}"))),
+            authorize(&state, Some(&format!("{SESSION_COOKIE}={first}")), true),
             AuthOutcome::Rejected(AuthFailure::Unauthenticated)
         );
         assert_eq!(
@@ -1207,7 +1224,7 @@ mod tests {
         let token = setup_password(&state, client(), "correct-horse").expect("首次设置应成功");
         assert!(reset_password(&state).expect("重置应成功"));
         assert_eq!(
-            authorize(&state, Some(&format!("{SESSION_COOKIE}={token}"))),
+            authorize(&state, Some(&format!("{SESSION_COOKIE}={token}")), true),
             AuthOutcome::Rejected(AuthFailure::SetupRequired)
         );
         assert!(!reset_password(&state).expect("重复重置应成功但无变化"));
@@ -1259,7 +1276,10 @@ mod tests {
         let state = test_state();
         let token = setup_password(&state, client(), "correct-horse").expect("首次设置应成功");
         let cookie = format!("{SESSION_COOKIE}={token}");
-        assert_eq!(authorize(&state, Some(&cookie)), AuthOutcome::Authorized);
+        assert_eq!(
+            authorize(&state, Some(&cookie), true),
+            AuthOutcome::Authorized
+        );
 
         let mut config = state.current_config().expect("应能读取配置");
         config.enabled = false;
@@ -1268,7 +1288,7 @@ mod tests {
             .expect("应能开启 Secure Cookie");
 
         assert_eq!(
-            authorize(&state, Some(&cookie)),
+            authorize(&state, Some(&cookie), true),
             AuthOutcome::Rejected(AuthFailure::Unauthenticated)
         );
     }

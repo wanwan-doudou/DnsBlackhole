@@ -25,6 +25,8 @@ const SECURITY_EVENT_AGGREGATE_LOOKBACK: usize = 32;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DnsStats {
+    #[serde(skip)]
+    pub(crate) anonymize_client_ip: bool,
     pub started_at: Option<u64>,
     #[serde(default)]
     pub dashboard_started_at: Option<u64>,
@@ -93,13 +95,17 @@ pub struct DnsStats {
     #[serde(default)]
     pub blocklist_hits: HashMap<String, u64>,
     pub traffic: Vec<TrafficBucket>,
-    /// DNS 报文字节量，随仪表盘统计范围一起从统计库汇总，不是进程内计数。
+    /// 统计启用时按所选时段从数据库汇总，关闭持久化时统计本次运行。
     #[serde(default)]
     pub traffic_totals: TrafficTotals,
     #[serde(default)]
     pub domain_traffic: HashMap<String, u64>,
     #[serde(default)]
     pub client_traffic: HashMap<String, u64>,
+    #[serde(skip)]
+    pub(crate) client_upstream_bytes: HashMap<String, u64>,
+    #[serde(skip)]
+    pub(crate) client_saved_bytes: HashMap<String, u64>,
     pub upstream_requests: Vec<UpstreamRequestStat>,
     pub upstream_avg_latency: Vec<UpstreamLatencyStat>,
 }
@@ -228,15 +234,111 @@ pub fn empty_status(
     }
 }
 
-pub(crate) fn reset_stats(stats: &Arc<Mutex<DnsStats>>) {
+pub(crate) fn reset_stats(stats: &Arc<Mutex<DnsStats>>, anonymize_client_ip: bool) {
     if let Ok(mut current) = stats.lock() {
         *current = DnsStats {
+            anonymize_client_ip,
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|duration| duration.as_secs()),
             ..DnsStats::default()
         };
+    }
+}
+
+const DOMAIN_LIMIT: usize = 4096;
+const CLIENT_LIMIT: usize = 1024;
+const BLOCKLIST_LIMIT: usize = 256;
+
+fn add_rank(map: &mut HashMap<String, u64>, key: &str, amount: u64, limit: usize) {
+    if let Some(count) = map.get_mut(key) {
+        *count += amount;
+    } else if map.len() < limit {
+        map.insert(key.to_owned(), amount);
+    }
+}
+
+impl DnsStats {
+    pub(crate) fn clear_dashboard(&mut self) {
+        self.queries = 0;
+        self.blocked = 0;
+        self.forwarded = 0;
+        self.failed = 0;
+        self.last_query = None;
+        self.last_blocked = None;
+        self.query_domains.clear();
+        self.blocked_domains.clear();
+        self.client_requests.clear();
+        self.client_blocked.clear();
+        self.blocklist_hits.clear();
+        self.traffic.clear();
+        self.traffic_totals = TrafficTotals::default();
+        self.domain_traffic.clear();
+        self.client_traffic.clear();
+        self.client_upstream_bytes.clear();
+        self.client_saved_bytes.clear();
+        self.upstream_requests.clear();
+        self.upstream_avg_latency.clear();
+    }
+
+    pub(crate) fn set_client_anonymization(&mut self, enabled: bool) {
+        if enabled && !self.anonymize_client_ip {
+            for ranks in [
+                &mut self.client_requests,
+                &mut self.client_blocked,
+                &mut self.client_traffic,
+                &mut self.client_upstream_bytes,
+                &mut self.client_saved_bytes,
+            ] {
+                for (ip, count) in std::mem::take(ranks) {
+                    *ranks.entry(crate::database::anonymize_ip(&ip)).or_default() += count;
+                }
+            }
+        }
+        self.anonymize_client_ip = enabled;
+    }
+
+    fn client_key(&self, ip: IpAddr) -> String {
+        if self.anonymize_client_ip {
+            crate::database::anonymized_client_ip(ip)
+        } else {
+            ip.to_string()
+        }
+    }
+
+    pub(crate) fn add_packet_bytes(
+        &mut self,
+        traffic: TrafficTotals,
+        origin: Option<(&str, IpAddr)>,
+    ) {
+        self.traffic_totals.client_bytes_in += traffic.client_bytes_in;
+        self.traffic_totals.client_bytes_out += traffic.client_bytes_out;
+        self.traffic_totals.upstream_bytes_out += traffic.upstream_bytes_out;
+        self.traffic_totals.upstream_bytes_in += traffic.upstream_bytes_in;
+        self.traffic_totals.cache_saved_bytes += traffic.cache_saved_bytes;
+        let bytes = traffic.client_bytes_in
+            + traffic.client_bytes_out
+            + traffic.upstream_bytes_out
+            + traffic.upstream_bytes_in;
+        if let Some((domain, client)) = origin {
+            let client = self.client_key(client);
+            add_rank(&mut self.domain_traffic, domain, bytes, DOMAIN_LIMIT);
+            add_rank(
+                &mut self.client_upstream_bytes,
+                &client,
+                traffic.upstream_bytes_in + traffic.upstream_bytes_out,
+                CLIENT_LIMIT,
+            );
+            add_rank(
+                &mut self.client_saved_bytes,
+                &client,
+                traffic.cache_saved_bytes,
+                CLIENT_LIMIT,
+            );
+            add_rank(&mut self.client_traffic, &client, bytes, CLIENT_LIMIT);
+        }
+        traffic_bucket(self).bytes += bytes;
     }
 }
 
@@ -252,11 +354,9 @@ pub(crate) fn record_query(
         if !detailed_runtime_stats {
             return;
         }
-        *current.query_domains.entry(domain.to_string()).or_default() += 1;
-        *current
-            .client_requests
-            .entry(client_ip.to_string())
-            .or_default() += 1;
+        add_rank(&mut current.query_domains, domain, 1, DOMAIN_LIMIT);
+        let client = current.client_key(client_ip);
+        add_rank(&mut current.client_requests, &client, 1, CLIENT_LIMIT);
         record_traffic(&mut current, false);
     }
 }
@@ -276,23 +376,12 @@ pub(crate) fn record_blocked_query(
         if !detailed_runtime_stats {
             return;
         }
-        *current.query_domains.entry(domain.to_string()).or_default() += 1;
-        *current
-            .blocked_domains
-            .entry(domain.to_string())
-            .or_default() += 1;
-        *current
-            .client_requests
-            .entry(client_ip.to_string())
-            .or_default() += 1;
-        *current
-            .client_blocked
-            .entry(client_ip.to_string())
-            .or_default() += 1;
-        *current
-            .blocklist_hits
-            .entry(rule_source.to_string())
-            .or_default() += 1;
+        add_rank(&mut current.query_domains, domain, 1, DOMAIN_LIMIT);
+        add_rank(&mut current.blocked_domains, domain, 1, DOMAIN_LIMIT);
+        let client = current.client_key(client_ip);
+        add_rank(&mut current.client_requests, &client, 1, CLIENT_LIMIT);
+        add_rank(&mut current.client_blocked, &client, 1, CLIENT_LIMIT);
+        add_rank(&mut current.blocklist_hits, rule_source, 1, BLOCKLIST_LIMIT);
         record_traffic(&mut current, false);
         record_traffic(&mut current, true);
     }
@@ -308,10 +397,7 @@ pub(crate) fn record_blocked(
         current.blocked += 1;
         current.last_blocked = Some(domain.to_string());
         if detailed_runtime_stats {
-            *current
-                .blocked_domains
-                .entry(domain.to_string())
-                .or_default() += 1;
+            add_rank(&mut current.blocked_domains, domain, 1, DOMAIN_LIMIT);
             record_traffic(&mut current, true);
         }
     }
@@ -535,10 +621,7 @@ fn persist_security_event(stats: &mut DnsStats, mut event: SecurityEvent) {
 
 /// 启动时把落盘的历史安全事件放回内存队列，让界面重启后仍能看到既有记录。
 /// 队列按 last_seen_at 升序排列，保持与运行期追加顺序一致。
-pub(crate) fn restore_security_events(
-    stats: &mut DnsStats,
-    mut events: Vec<SecurityEvent>,
-) {
+pub(crate) fn restore_security_events(stats: &mut DnsStats, mut events: Vec<SecurityEvent>) {
     events.sort_by_key(|event| (event.last_seen_at, event.first_seen_at));
     if events.len() > SECURITY_EVENT_CAPACITY {
         events.drain(..events.len() - SECURITY_EVENT_CAPACITY);
@@ -577,18 +660,10 @@ pub(crate) fn record_response_blocked(
 
         current.blocked += 1;
         current.last_blocked = Some(domain.to_string());
-        *current
-            .blocked_domains
-            .entry(domain.to_string())
-            .or_default() += 1;
-        *current
-            .client_blocked
-            .entry(client_ip.to_string())
-            .or_default() += 1;
-        *current
-            .blocklist_hits
-            .entry(rule_source.to_string())
-            .or_default() += 1;
+        add_rank(&mut current.blocked_domains, domain, 1, DOMAIN_LIMIT);
+        let client = current.client_key(client_ip);
+        add_rank(&mut current.client_blocked, &client, 1, CLIENT_LIMIT);
+        add_rank(&mut current.blocklist_hits, rule_source, 1, BLOCKLIST_LIMIT);
         record_traffic(&mut current, true);
     }
 }
@@ -610,24 +685,26 @@ pub(crate) fn apply_cache_stats(stats: &mut DnsStats, cache: DnsCacheStatsSnapsh
 }
 
 fn record_traffic(stats: &mut DnsStats, blocked: bool) {
+    increment_traffic_bucket(traffic_bucket(stats), blocked);
+}
+
+fn traffic_bucket(stats: &mut DnsStats) -> &mut TrafficBucket {
     let minute = current_minute();
 
-    if let Some(bucket) = stats.traffic.last_mut()
-        && bucket.minute == minute
-    {
-        increment_traffic_bucket(bucket, blocked);
-        return;
-    }
-
-    if let Some(bucket) = stats
+    if stats
         .traffic
-        .iter_mut()
-        .find(|bucket| bucket.minute == minute)
+        .last()
+        .is_some_and(|bucket| bucket.minute == minute)
     {
-        increment_traffic_bucket(bucket, blocked);
-        return;
+        return stats.traffic.last_mut().unwrap();
     }
-
+    if let Some(index) = stats
+        .traffic
+        .iter()
+        .position(|bucket| bucket.minute == minute)
+    {
+        return &mut stats.traffic[index];
+    }
     let oldest_minute = minute.saturating_sub(TRAFFIC_BUCKET_WINDOW_MINUTES);
     stats
         .traffic
@@ -637,11 +714,10 @@ fn record_traffic(stats: &mut DnsStats, blocked: bool) {
         ..TrafficBucket::default()
     });
 
-    let bucket = stats
+    stats
         .traffic
         .last_mut()
-        .expect("traffic bucket should exist after push");
-    increment_traffic_bucket(bucket, blocked);
+        .expect("traffic bucket should exist after push")
 }
 
 fn increment_traffic_bucket(bucket: &mut TrafficBucket, blocked: bool) {
@@ -673,6 +749,84 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn runtime_rankings_remain_bounded_and_keep_counting_existing_keys() {
+        let stats = Arc::new(Mutex::new(DnsStats::default()));
+        let traffic = TrafficTotals {
+            client_bytes_in: 2,
+            client_bytes_out: 3,
+            upstream_bytes_out: 5,
+            upstream_bytes_in: 7,
+            cache_saved_bytes: 11,
+        };
+        let n = DOMAIN_LIMIT + 64;
+        for i in (0..n).chain(std::iter::once(0)) {
+            let domain = format!("d{i}.example");
+            let client = IpAddr::from(std::net::Ipv4Addr::from(i as u32 + 1));
+            let source = format!("list-{i}");
+            record_blocked_query(&stats, &domain, client, &source, true);
+            stats
+                .lock()
+                .unwrap()
+                .add_packet_bytes(traffic, Some((&domain, client)));
+        }
+        let s = stats.lock().unwrap();
+        for (map, limit, key, value) in [
+            (&s.query_domains, 4096, "d0.example", 2),
+            (&s.blocked_domains, 4096, "d0.example", 2),
+            (&s.client_requests, 1024, "0.0.0.1", 2),
+            (&s.client_blocked, 1024, "0.0.0.1", 2),
+            (&s.domain_traffic, 4096, "d0.example", 34),
+            (&s.client_traffic, 1024, "0.0.0.1", 34),
+            (&s.blocklist_hits, 256, "list-0", 2),
+        ] {
+            assert_eq!(map.len(), limit);
+            assert_eq!(map[key], value);
+        }
+        let count = (n + 1) as u64;
+        assert_eq!((s.queries, s.blocked), (count, count));
+        assert_eq!(s.traffic_totals.client_bytes_in, 2 * count);
+        assert_eq!(s.traffic_totals.cache_saved_bytes, 11 * count);
+        assert_eq!(s.traffic.iter().map(|b| b.bytes).sum::<u64>(), 17 * count);
+    }
+
+    #[test]
+    fn runtime_client_rankings_use_persisted_ipv4_and_ipv6_masks() {
+        let stats = Arc::new(Mutex::new(DnsStats::default()));
+        reset_stats(&stats, true);
+        for raw in [
+            "192.0.2.71",
+            "192.0.2.84",
+            "2001:db8:42:1::cade",
+            "2001:db8:42:1::beef",
+        ] {
+            let ip = raw.parse().unwrap();
+            record_query(&stats, "test.example", ip, true);
+            record_response_blocked(
+                &stats,
+                "test.example",
+                ip,
+                "source",
+                ResponseProtectionKind::Rebinding,
+                true,
+            );
+            stats.lock().unwrap().add_packet_bytes(
+                TrafficTotals {
+                    client_bytes_in: 42,
+                    ..Default::default()
+                },
+                Some(("test.example", ip)),
+            );
+        }
+        let s = stats.lock().unwrap();
+        for key in ["192.0.2.0", "2001:db8:42:1:0:0:0:0"] {
+            assert_eq!(s.client_requests[key], 2);
+            assert_eq!(s.client_blocked[key], 2);
+            assert_eq!(s.client_traffic[key], 84);
+        }
+        assert_eq!(s.client_requests.len(), 2);
+    }
 
     #[test]
     fn aggregates_consecutive_security_events_and_counts_udp_drops() {
@@ -752,7 +906,10 @@ mod tests {
             current.security_events.len(),
             SECURITY_EVENT_AGGREGATE_LOOKBACK + 2
         );
-        assert_eq!(current.invalid_query_total as usize, SECURITY_EVENT_AGGREGATE_LOOKBACK + 2);
+        assert_eq!(
+            current.invalid_query_total as usize,
+            SECURITY_EVENT_AGGREGATE_LOOKBACK + 2
+        );
     }
 
     #[test]

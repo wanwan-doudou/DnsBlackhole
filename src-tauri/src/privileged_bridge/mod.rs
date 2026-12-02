@@ -2,7 +2,11 @@ use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(
+    all(target_os = "macos", feature = "desktop"),
+    target_os = "linux",
+    windows
+))]
 mod client;
 #[cfg(target_os = "macos")]
 mod daemon;
@@ -10,14 +14,17 @@ mod daemon;
 mod linux_daemon;
 #[cfg(all(feature = "system-service", target_os = "linux"))]
 pub(crate) mod linux_system_dns;
+pub(crate) mod macos_system_dns;
 #[cfg(any(
     target_os = "macos",
     windows,
     all(feature = "system-service", target_os = "linux")
 ))]
 pub(crate) mod rpc_server;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "desktop"))]
 mod service_management;
+#[cfg(any(target_os = "macos", test))]
+mod socket_guard;
 #[cfg(windows)]
 mod windows_pipe;
 #[cfg(windows)]
@@ -25,18 +32,22 @@ mod windows_service;
 #[cfg(windows)]
 mod windows_service_management;
 #[cfg(windows)]
-mod windows_system_dns;
+pub(crate) mod windows_system_dns;
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(
+    all(target_os = "macos", feature = "desktop"),
+    target_os = "linux",
+    windows
+))]
 pub(crate) use client::ServiceClient;
 #[cfg(target_os = "macos")]
 pub use daemon::run_daemon;
 #[cfg(all(feature = "system-service", target_os = "linux"))]
 pub use linux_daemon::run_daemon as run_linux_daemon;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "desktop"))]
 pub(crate) use service_management::{
     cleanup_legacy_launch_agent, ensure_macos_service_current, macos_service_install,
-    macos_service_open_settings, macos_service_uninstall,
+    macos_service_open_settings, macos_service_snapshot, macos_service_uninstall,
 };
 #[cfg(windows)]
 pub use windows_service::run_service_dispatcher as run_windows_service;
@@ -89,7 +100,17 @@ pub fn handle_windows_service_command() -> Option<Result<(), String>> {
     if command == "--windows-service-install-request" {
         return Some(
             windows_service_management::install_windows_service(legacy_data_dir.as_deref())
-                .map(|_| ()),
+                .and_then(|status| {
+                    if status.ready {
+                        return Ok(());
+                    }
+                    let detail = status
+                        .diagnostic
+                        .unwrap_or_else(|| format!("当前状态为 {:?}", status.state));
+                    let error = format!("Windows DNS 服务安装后未就绪：{detail}");
+                    windows_service_management::log_service_management_error(&error);
+                    Err(error)
+                }),
         );
     }
     Some(
@@ -100,6 +121,77 @@ pub fn handle_windows_service_command() -> Option<Result<(), String>> {
     )
 }
 
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn validate_system_dns_config(config: &crate::config::AppConfig) -> Result<(), String> {
+    use std::net::Ipv4Addr;
+
+    if config.listen_port != 53 {
+        return Err("接管系统 DNS 前，请将 DNS 监听端口设置为 53".to_string());
+    }
+    let listen_host = config
+        .listen_host
+        .trim()
+        .parse::<Ipv4Addr>()
+        .map_err(|_| "接管系统 DNS 前，监听地址必须是 0.0.0.0 或 127.0.0.1".to_string())?;
+    if listen_host != Ipv4Addr::UNSPECIFIED && listen_host != Ipv4Addr::LOCALHOST {
+        return Err("接管系统 DNS 前，监听地址必须是 0.0.0.0 或 127.0.0.1".to_string());
+    }
+    if !config.listen_ipv6 {
+        return Err("接管系统 DNS 前，请启用 IPv6 双栈监听，避免 IPv6 DNS 绕过过滤".to_string());
+    }
+    let ipv6 = config.listen_ipv6_host.trim().parse::<std::net::Ipv6Addr>();
+    if !matches!(ipv6, Ok(ip) if ip.is_unspecified() || ip.is_loopback()) {
+        return Err("接管系统 DNS 前，IPv6 监听地址必须是 :: 或 ::1".to_string());
+    }
+    use crate::config::UpstreamServer;
+    let local_host = |host: &str| {
+        let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+        host.eq_ignore_ascii_case("localhost")
+            || host.to_ascii_lowercase().ends_with(".localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback() || ip.is_unspecified())
+    };
+    let cyclic = |server: UpstreamServer| match server {
+        UpstreamServer::Udp(addr) => {
+            addr.ip().to_canonical().is_loopback() || addr.ip().is_unspecified()
+        }
+        UpstreamServer::UdpHostname { hostname, .. }
+        | UpstreamServer::Tls { hostname, .. }
+        | UpstreamServer::Quic { hostname, .. } => local_host(&hostname),
+        UpstreamServer::Doh(url) => reqwest::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(local_host))
+            .unwrap_or(false),
+    };
+    if config
+        .upstream_servers()?
+        .into_iter()
+        .chain(config.fallback_servers()?)
+        .chain(
+            config
+                .domain_upstream_rule_specs()?
+                .into_iter()
+                .flat_map(|r| r.upstreams),
+        )
+        .chain(
+            config
+                .client_upstream_rule_specs()?
+                .into_iter()
+                .flat_map(|r| r.upstreams),
+        )
+        .any(cyclic)
+        || config
+            .bootstrap_servers()?
+            .iter()
+            .any(|a| a.ip().to_canonical().is_loopback() || a.ip().is_unspecified())
+    {
+        return Err("接管系统 DNS 的上游不能指向本机回环地址".into());
+    }
+    Ok(())
+}
+
+// 新 RPC 沿用原有握手和响应格式，旧客户端仍可调用协议 6 的所有方法。
 // 协议 6：系统 DNS 状态包含活动/备份网卡详情，并支持自定义恢复地址。
 // GUI 只通过本协议做配置、状态查询和日志读取，不再转发 DNS 查询。
 pub const BRIDGE_PROTOCOL_VERSION: u16 = 6;

@@ -1,6 +1,7 @@
 use std::{
     ffi::{OsStr, OsString},
     fs,
+    io::{Read, Seek, SeekFrom},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr, thread,
@@ -12,8 +13,8 @@ use windows_service::{
     Error,
     service::{
         ServiceAccess, ServiceAction, ServiceActionType, ServiceDependency, ServiceErrorControl,
-        ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
-        ServiceState, ServiceType,
+        ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo,
+        ServiceStartType, ServiceState, ServiceType,
     },
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
@@ -28,7 +29,11 @@ use windows_sys::Win32::{
 
 use crate::storage;
 
-use super::{ServiceClient, windows_system_dns};
+use super::{
+    ServiceClient,
+    windows_service::{SERVICE_LOG_FILE, write_service_log},
+    windows_system_dns,
+};
 
 pub(crate) const WINDOWS_SERVICE_NAME: &str = "DnsBlackholeService";
 const WINDOWS_SERVICE_DISPLAY_NAME: &str = "DnsBlackhole DNS Service";
@@ -37,6 +42,8 @@ const SERVICE_TRANSITION_ATTEMPTS: usize = 240;
 const SERVICE_TRANSITION_INTERVAL: Duration = Duration::from_millis(250);
 const SERVICE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+const MANAGEMENT_ERROR_PREFIX: &str = "[服务管理错误]";
+const SERVICE_LOG_TAIL_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,16 +119,25 @@ pub(crate) fn windows_service_status() -> Result<WindowsServiceStatus, String> {
 pub(crate) fn install_windows_service(
     legacy_default_dir: Option<&Path>,
 ) -> Result<WindowsServiceStatus, String> {
-    run_elevated_service_command("--windows-service-install", legacy_default_dir)?;
-    wait_for_service_ready()
+    let log_offset = service_log_offset();
+    run_elevated_service_command("--windows-service-install", legacy_default_dir, log_offset)?;
+    wait_for_service_ready(log_offset)
 }
 
 pub(crate) fn uninstall_windows_service() -> Result<WindowsServiceStatus, String> {
-    run_elevated_service_command("--windows-service-uninstall", None)?;
+    run_elevated_service_command("--windows-service-uninstall", None, service_log_offset())?;
     windows_service_status()
 }
 
 pub fn install_windows_service_elevated(
+    source_executable: &Path,
+    legacy_default_dir: Option<&Path>,
+) -> Result<(), String> {
+    install_and_start_service(source_executable, legacy_default_dir)
+        .inspect_err(|error| log_service_management_error(error))
+}
+
+fn install_and_start_service(
     source_executable: &Path,
     legacy_default_dir: Option<&Path>,
 ) -> Result<(), String> {
@@ -157,6 +173,13 @@ pub fn install_windows_service_elevated(
     service
         .set_description("在系统启动阶段提供本机 DNS 黑名单解析，不依赖 GUI 登录启动。")
         .map_err(|error| service_error("设置 Windows DNS 服务说明失败", error))?;
+    let log_offset = service_log_offset();
+    service
+        .start::<OsString>(&[])
+        .map_err(|error| service_error("启动 Windows DNS 服务失败", error))
+        .and_then(|()| wait_for_service_started(&service))
+        .map_err(|error| with_service_log_detail(error, log_offset))?;
+
     service
         .update_failure_actions(ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 60 * 60)),
@@ -171,14 +194,14 @@ pub fn install_windows_service_elevated(
         .map_err(|error| service_error("设置 Windows DNS 服务恢复策略失败", error))?;
     service
         .set_failure_actions_on_non_crash_failures(true)
-        .map_err(|error| service_error("启用 Windows DNS 服务失败恢复策略失败", error))?;
-    service
-        .start::<OsString>(&[])
-        .map_err(|error| service_error("启动 Windows DNS 服务失败", error))?;
-    wait_for_state(&service, ServiceState::Running)
+        .map_err(|error| service_error("启用 Windows DNS 服务失败恢复策略失败", error))
 }
 
 pub fn uninstall_windows_service_elevated() -> Result<(), String> {
+    remove_windows_service().inspect_err(|error| log_service_management_error(error))
+}
+
+fn remove_windows_service() -> Result<(), String> {
     let default_data_dir = storage::windows_service_default_dir()?;
     windows_system_dns::restore_system_dns_if_managed(&default_data_dir)
         .map_err(|error| format!("卸载系统服务前恢复原 DNS 失败：{error}"))?;
@@ -283,34 +306,72 @@ fn service_install_dir() -> Result<PathBuf, String> {
         .join("Service"))
 }
 
-fn wait_for_state(
-    service: &windows_service::service::Service,
-    expected: ServiceState,
-) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+enum StartPoll {
+    Waiting { saw_start_pending: bool },
+    Running,
+    Failed(ServiceExitCode),
+}
+
+fn classify_start_poll(
+    state: ServiceState,
+    exit_code: ServiceExitCode,
+    saw_start_pending: bool,
+) -> StartPoll {
+    match state {
+        ServiceState::Running => StartPoll::Running,
+        ServiceState::Stopped if saw_start_pending || exit_code != ServiceExitCode::NO_ERROR => {
+            StartPoll::Failed(exit_code)
+        }
+        _ => StartPoll::Waiting {
+            saw_start_pending: saw_start_pending || state == ServiceState::StartPending,
+        },
+    }
+}
+
+fn wait_for_service_started(service: &windows_service::service::Service) -> Result<(), String> {
+    let mut saw_start_pending = false;
     for attempt in 0..SERVICE_TRANSITION_ATTEMPTS {
         let status = service
             .query_status()
             .map_err(|error| service_error("读取 Windows DNS 服务状态失败", error))?;
-        if status.current_state == expected {
-            return Ok(());
+        match classify_start_poll(status.current_state, status.exit_code, saw_start_pending) {
+            StartPoll::Running => return Ok(()),
+            StartPoll::Failed(code) => {
+                return Err(format!("Windows DNS 服务启动后已停止（退出码 {code:?}）"));
+            }
+            StartPoll::Waiting {
+                saw_start_pending: seen,
+            } => saw_start_pending = seen,
         }
         if attempt + 1 < SERVICE_TRANSITION_ATTEMPTS {
             thread::sleep(SERVICE_TRANSITION_INTERVAL);
         }
     }
-    Err(format!("等待 Windows DNS 服务进入 {expected:?} 状态超时"))
+    Err("等待 Windows DNS 服务进入 Running 状态超时".to_string())
 }
 
-fn wait_for_service_ready() -> Result<WindowsServiceStatus, String> {
+fn ready_poll_finished(status: &WindowsServiceStatus) -> bool {
+    status.ready
+        || matches!(
+            status.state,
+            WindowsServiceState::Stopped | WindowsServiceState::NotInstalled
+        )
+}
+
+fn wait_for_service_ready(log_offset: u64) -> Result<WindowsServiceStatus, String> {
     let mut last = windows_service_status()?;
     for attempt in 0..SERVICE_TRANSITION_ATTEMPTS {
-        if last.ready {
-            return Ok(last);
+        if ready_poll_finished(&last) {
+            break;
         }
         if attempt + 1 < SERVICE_TRANSITION_ATTEMPTS {
             thread::sleep(SERVICE_TRANSITION_INTERVAL);
             last = windows_service_status()?;
         }
+    }
+    if !last.ready && last.diagnostic.is_none() {
+        last.diagnostic = service_log_error_since(log_offset);
     }
     Ok(last)
 }
@@ -318,6 +379,7 @@ fn wait_for_service_ready() -> Result<WindowsServiceStatus, String> {
 fn run_elevated_service_command(
     command: &str,
     legacy_default_dir: Option<&Path>,
+    log_offset: u64,
 ) -> Result<(), String> {
     let executable =
         std::env::current_exe().map_err(|error| format!("读取当前程序路径失败：{error}"))?;
@@ -368,11 +430,91 @@ fn run_elevated_service_command(
         ));
     }
     if exit_code != 0 {
-        return Err(format!(
-            "Windows DNS 服务管理操作未完成（退出码 {exit_code}）"
+        return Err(with_service_log_detail(
+            format!("Windows DNS 服务管理操作未完成（退出码 {exit_code}）"),
+            log_offset,
         ));
     }
     Ok(())
+}
+
+pub(super) fn log_service_management_error(error: &str) {
+    write_service_log(&format!("{MANAGEMENT_ERROR_PREFIX} {error}"));
+}
+
+fn service_log_path() -> Option<PathBuf> {
+    Some(
+        storage::windows_service_default_dir()
+            .ok()?
+            .join(SERVICE_LOG_FILE),
+    )
+}
+
+fn service_log_offset() -> u64 {
+    service_log_path()
+        .and_then(|path| fs::metadata(path).ok())
+        .map_or(0, |metadata| metadata.len())
+}
+
+fn service_log_error_since(offset: u64) -> Option<String> {
+    read_service_log_error(&service_log_path()?, offset)
+}
+
+fn with_service_log_detail(message: String, offset: u64) -> String {
+    match service_log_error_since(offset) {
+        Some(detail) => format!("{message}：{detail}"),
+        None => message,
+    }
+}
+
+fn read_service_log_error(path: &Path, offset: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let end = file.metadata().ok()?.len();
+    let offset = if offset > end { 0 } else { offset };
+    // 多读分界处的一个字节，以便既跳过残行，又保留恰好从行首开始的日志。
+    let start = offset.max(end.saturating_sub(SERVICE_LOG_TAIL_BYTES + 1));
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(end - start).read_to_end(&mut bytes).ok()?;
+    let tail = String::from_utf8_lossy(&bytes);
+    let messages = if end - offset > SERVICE_LOG_TAIL_BYTES {
+        tail.split_once('\n')?.1
+    } else {
+        &tail
+    };
+    latest_service_error(messages)
+}
+
+fn latest_service_error(messages: &str) -> Option<String> {
+    const PROGRESS_PREFIXES: &[&str] = &[
+        "[加载耗时]",
+        "服务进程开始初始化",
+        "存储定位完成",
+        "数据库与配置初始化完成",
+        "规则加载与 DNS 监听初始化完成",
+        "服务已进入运行状态",
+    ];
+    let mut latest = None;
+    for line in messages.lines().rev().map(str::trim) {
+        let message = match line.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            Some((timestamp, message)) if timestamp.parse::<u64>().is_ok() => message.trim(),
+            _ => line,
+        };
+        if let Some(error) = message.strip_prefix(MANAGEMENT_ERROR_PREFIX) {
+            let error = error.trim();
+            if !error.is_empty() {
+                return Some(error.to_owned());
+            }
+        } else if latest.is_none()
+            && !message.is_empty()
+            && !PROGRESS_PREFIXES
+                .iter()
+                .any(|prefix| message.starts_with(prefix))
+        {
+            latest = Some(message);
+        }
+    }
+    latest.map(str::to_owned)
 }
 
 fn quote_windows_argument(value: &OsStr) -> String {
@@ -492,9 +634,167 @@ fn service_error(context: &str, error: Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{WindowsServiceState, quote_windows_argument, status_from_probe};
+    use super::{
+        ServiceExitCode, ServiceState, StartPoll, WindowsServiceState, classify_start_poll,
+        quote_windows_argument, read_service_log_error, ready_poll_finished, status_from_probe,
+    };
     use crate::privileged_bridge::{BRIDGE_PROTOCOL_VERSION, HelloResult};
-    use std::ffi::OsStr;
+    use std::{ffi::OsStr, fs, io::Write};
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn start_poll_waits_for_initial_clean_stop_and_accepts_running() {
+        let code = ServiceExitCode::Win32(0);
+        assert_eq!(
+            classify_start_poll(ServiceState::Stopped, code, false),
+            StartPoll::Waiting {
+                saw_start_pending: false
+            }
+        );
+        for saw_start_pending in [false, true] {
+            assert_eq!(
+                classify_start_poll(ServiceState::Running, code, saw_start_pending),
+                StartPoll::Running
+            );
+        }
+    }
+
+    #[test]
+    fn clean_stop_after_start_pending_is_a_start_failure() {
+        let code = ServiceExitCode::Win32(0);
+        let StartPoll::Waiting { saw_start_pending } =
+            classify_start_poll(ServiceState::StartPending, code, false)
+        else {
+            panic!("StartPending 应继续等待");
+        };
+        assert!(saw_start_pending);
+        assert_eq!(
+            classify_start_poll(ServiceState::StopPending, code, saw_start_pending),
+            StartPoll::Waiting {
+                saw_start_pending: true
+            }
+        );
+        assert_eq!(
+            classify_start_poll(ServiceState::Stopped, code, saw_start_pending),
+            StartPoll::Failed(code)
+        );
+    }
+
+    #[test]
+    fn nonzero_stop_codes_fail_without_observing_start_pending() {
+        for code in [
+            ServiceExitCode::Win32(1),
+            ServiceExitCode::ServiceSpecific(5),
+        ] {
+            assert_eq!(
+                classify_start_poll(ServiceState::Stopped, code, false),
+                StartPoll::Failed(code)
+            );
+        }
+    }
+
+    #[test]
+    fn newest_management_error_takes_priority_over_later_service_lines() {
+        let mut log = NamedTempFile::new().unwrap();
+        writeln!(log, "[1] [服务管理错误] 旧管理错误").unwrap();
+        writeln!(
+            log,
+            "[2] [服务管理错误] Windows DNS 服务启动后已停止（退出码 Win32(1)）：端口冲突"
+        )
+        .unwrap();
+        writeln!(log, "[3] 后续错误").unwrap();
+        assert_eq!(
+            read_service_log_error(log.path(), 0).as_deref(),
+            Some("Windows DNS 服务启动后已停止（退出码 Win32(1)）：端口冲突")
+        );
+    }
+
+    #[test]
+    fn startup_error_uses_only_new_lines_and_skips_progress() {
+        let mut log = NamedTempFile::new().unwrap();
+        writeln!(log, "[1] [服务管理错误] 上一次安装失败").unwrap();
+        let offset = log.as_file().metadata().unwrap().len();
+        writeln!(log, "[2] 先前错误").unwrap();
+        writeln!(log, "[3] 配置版本 20 高于当前支持的版本 19").unwrap();
+        writeln!(log, "[4] [加载耗时][服务] 配置：2 ms").unwrap();
+        writeln!(log, "[5] 存储定位完成，耗时 3 ms").unwrap();
+        assert_eq!(
+            read_service_log_error(log.path(), offset).as_deref(),
+            Some("配置版本 20 高于当前支持的版本 19")
+        );
+    }
+
+    #[test]
+    fn empty_and_progress_only_log_increments_have_no_error() {
+        let mut log = NamedTempFile::new().unwrap();
+        writeln!(log, "[1] 上一次启动失败").unwrap();
+        let offset = log.as_file().metadata().unwrap().len();
+        assert_eq!(read_service_log_error(log.path(), offset), None);
+        writeln!(log, "[2] 服务进程开始初始化\n[3] 存储定位完成，耗时 1 ms").unwrap();
+        writeln!(log, "[4] 数据库与配置初始化完成，耗时 1 ms").unwrap();
+        writeln!(log, "[5] 规则加载与 DNS 监听初始化完成，耗时 1 ms").unwrap();
+        writeln!(log, "[6] 服务已进入运行状态，总耗时 6 ms").unwrap();
+        writeln!(log, "[加载耗时][服务] 总计：6 ms\n  ").unwrap();
+        assert_eq!(read_service_log_error(log.path(), offset), None);
+    }
+
+    #[test]
+    fn missing_and_truncated_logs_use_the_available_increment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.log");
+        assert_eq!(read_service_log_error(&path, 0), None);
+        fs::write(&path, "[1] 较长的历史记录\n".repeat(10)).unwrap();
+        let offset = fs::metadata(&path).unwrap().len();
+        fs::write(&path, "[2] 监听端口冲突\n").unwrap();
+        assert_eq!(
+            read_service_log_error(&path, offset).as_deref(),
+            Some("监听端口冲突")
+        );
+    }
+
+    #[test]
+    fn log_tail_ignores_cut_progress_lines_and_decodes_invalid_utf8() {
+        let mut log = NamedTempFile::new().unwrap();
+        writeln!(log, "[1] [服务管理错误] 尾部范围外的错误").unwrap();
+        writeln!(log, "[2] [加载耗时] {}", "测".repeat(32 * 1024)).unwrap();
+        assert_eq!(read_service_log_error(log.path(), 0), None);
+        write!(log, "[3] 端口冲突").unwrap();
+        log.write_all(b"\xff\n").unwrap();
+        assert_eq!(
+            read_service_log_error(log.path(), 0).as_deref(),
+            Some("端口冲突�")
+        );
+    }
+
+    #[test]
+    fn ready_poll_finishes_only_when_ready_stopped_or_not_installed() {
+        use WindowsServiceState::*;
+        for (state, finished) in [
+            (NotInstalled, true),
+            (Stopped, true),
+            (StartPending, false),
+            (StopPending, false),
+            (Running, false),
+            (ContinuePending, false),
+            (PausePending, false),
+            (Paused, false),
+        ] {
+            assert_eq!(
+                ready_poll_finished(&status_from_probe(state, "1".into(), None)),
+                finished,
+                "{state:?}"
+            );
+        }
+        let status = status_from_probe(
+            Running,
+            "1".into(),
+            Some(Ok(HelloResult {
+                protocol_version: BRIDGE_PROTOCOL_VERSION,
+                service_version: "1".into(),
+            })),
+        );
+        assert!(ready_poll_finished(&status));
+    }
 
     #[test]
     fn quotes_windows_arguments_with_spaces_and_trailing_backslashes() {

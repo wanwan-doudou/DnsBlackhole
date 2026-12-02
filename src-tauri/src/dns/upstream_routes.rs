@@ -3,50 +3,84 @@ use std::{
     sync::{Arc, atomic::AtomicUsize},
 };
 
-use crate::config::{AppConfig, ClientUpstreamRuleSpec, DomainUpstreamRuleSpec};
+use crate::config::{AppConfig, UpstreamServer};
 
 use super::ip_network::IpNetwork;
 use super::upstream::{RuntimeUpstream, build_runtime_upstreams_with_dnssec};
 
-pub(crate) struct RouteUpstreamPool {
+pub(crate) struct RouteUpstreamPool<T = RuntimeUpstream> {
     key: String,
-    pub(crate) upstreams: Vec<RuntimeUpstream>,
+    pub(crate) upstreams: Vec<T>,
     pub(crate) next_upstream: AtomicUsize,
 }
 
-pub(crate) struct UpstreamRoutes {
-    domains: Vec<DomainRoute>,
-    clients: Vec<ClientRoute>,
+pub(crate) struct UpstreamRoutes<T = RuntimeUpstream> {
+    domains: Vec<DomainRoute<T>>,
+    clients: Vec<ClientRoute<T>>,
 }
 
-struct DomainRoute {
+struct DomainRoute<T> {
     pattern: String,
     include_subdomains: bool,
-    pool: Arc<RouteUpstreamPool>,
+    pool: Arc<RouteUpstreamPool<T>>,
 }
 
-struct ClientRoute {
+struct ClientRoute<T> {
     network: IpNetwork,
-    pool: Arc<RouteUpstreamPool>,
+    pool: Arc<RouteUpstreamPool<T>>,
 }
 
 impl UpstreamRoutes {
     pub(crate) fn from_config(config: &AppConfig) -> Result<Self, String> {
         let bootstrap = config.bootstrap_servers()?;
+        Self::from_config_with(config, |servers| {
+            build_runtime_upstreams_with_dnssec(servers, &bootstrap, config.dnssec_enabled)
+        })
+    }
+}
+
+impl<T> UpstreamRoutes<T> {
+    pub(super) fn from_config_with(
+        config: &AppConfig,
+        build: impl Fn(Vec<UpstreamServer>) -> Vec<T>,
+    ) -> Result<Self, String> {
+        let pool = |key, servers| {
+            Arc::new(RouteUpstreamPool {
+                key,
+                upstreams: build(servers),
+                next_upstream: AtomicUsize::new(0),
+            })
+        };
         let domains = config
             .domain_upstream_rule_specs()?
             .into_iter()
-            .map(|spec| build_domain_route(spec, &bootstrap, config.dnssec_enabled))
+            .map(|spec| {
+                let key = format!(
+                    "domain:{}{}",
+                    if spec.include_subdomains { "*." } else { "" },
+                    spec.pattern
+                );
+                DomainRoute {
+                    pattern: spec.pattern,
+                    include_subdomains: spec.include_subdomains,
+                    pool: pool(key, spec.upstreams),
+                }
+            })
             .collect();
         let clients = config
             .client_upstream_rule_specs()?
             .into_iter()
-            .map(|spec| build_client_route(spec, &bootstrap, config.dnssec_enabled))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|spec| {
+                Ok(ClientRoute {
+                    network: IpNetwork::parse(&spec.network, "客户端上游策略")?,
+                    pool: pool(format!("client:{}", spec.network), spec.upstreams),
+                })
+            })
+            .collect::<Result<_, String>>()?;
         Ok(Self { domains, clients })
     }
 
-    pub(crate) fn select(&self, domain: &str, client: IpAddr) -> Option<Arc<RouteUpstreamPool>> {
+    pub(crate) fn select(&self, domain: &str, client: IpAddr) -> Option<Arc<RouteUpstreamPool<T>>> {
         let client_route = self
             .clients
             .iter()
@@ -60,7 +94,7 @@ impl UpstreamRoutes {
     }
 
     /// 只选择显式匹配该域名的域名分流规则，不受客户端分流优先级影响。
-    pub(crate) fn select_domain(&self, domain: &str) -> Option<Arc<RouteUpstreamPool>> {
+    pub(crate) fn select_domain(&self, domain: &str) -> Option<Arc<RouteUpstreamPool<T>>> {
         self.domains
             .iter()
             .filter(|route| route.matches(domain))
@@ -69,64 +103,24 @@ impl UpstreamRoutes {
     }
 }
 
-impl RouteUpstreamPool {
+impl<T> RouteUpstreamPool<T> {
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
 }
 
-impl DomainRoute {
+impl<T> DomainRoute<T> {
     fn matches(&self, domain: &str) -> bool {
-        domain == self.pattern
-            || (self.include_subdomains
-                && domain
-                    .strip_suffix(&self.pattern)
-                    .is_some_and(|prefix| prefix.ends_with('.')))
+        matches_domain(domain, &self.pattern, self.include_subdomains)
     }
 }
 
-fn build_domain_route(
-    spec: DomainUpstreamRuleSpec,
-    bootstrap: &[std::net::SocketAddr],
-    dnssec_enabled: bool,
-) -> DomainRoute {
-    let key = format!(
-        "domain:{}{}",
-        if spec.include_subdomains { "*." } else { "" },
-        spec.pattern
-    );
-    DomainRoute {
-        pattern: spec.pattern,
-        include_subdomains: spec.include_subdomains,
-        pool: Arc::new(RouteUpstreamPool {
-            key,
-            upstreams: build_runtime_upstreams_with_dnssec(
-                spec.upstreams,
-                bootstrap,
-                dnssec_enabled,
-            ),
-            next_upstream: AtomicUsize::new(0),
-        }),
-    }
-}
-
-fn build_client_route(
-    spec: ClientUpstreamRuleSpec,
-    bootstrap: &[std::net::SocketAddr],
-    dnssec_enabled: bool,
-) -> Result<ClientRoute, String> {
-    Ok(ClientRoute {
-        network: IpNetwork::parse(&spec.network, "客户端上游策略")?,
-        pool: Arc::new(RouteUpstreamPool {
-            key: format!("client:{}", spec.network),
-            upstreams: build_runtime_upstreams_with_dnssec(
-                spec.upstreams,
-                bootstrap,
-                dnssec_enabled,
-            ),
-            next_upstream: AtomicUsize::new(0),
-        }),
-    })
+pub(super) fn matches_domain(domain: &str, pattern: &str, subdomains: bool) -> bool {
+    domain == pattern
+        || (subdomains
+            && domain
+                .strip_suffix(pattern)
+                .is_some_and(|prefix| prefix.ends_with('.')))
 }
 
 #[cfg(test)]

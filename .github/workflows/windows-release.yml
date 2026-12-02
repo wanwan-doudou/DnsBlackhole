@@ -21,7 +21,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
 
       - uses: Swatinem/rust-cache@v2
@@ -81,7 +81,7 @@ jobs:
           }
 
       - name: 上传 Windows Release artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: DnsBlackhole-windows-x64-release
           path: |

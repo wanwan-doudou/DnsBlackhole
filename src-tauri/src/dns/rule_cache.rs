@@ -9,6 +9,8 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+use std::cell::Cell;
 #[cfg(not(test))]
 use std::thread;
 
@@ -25,14 +27,16 @@ const LEGACY_RULE_CACHE_FILES: [&str; 2] =
     [".compiled-rules-v1.postcard", ".compiled-rules-v2.postcard"];
 const FINGERPRINT_BUFFER_SIZE: usize = 256 * 1024;
 const DESERIALIZE_BUFFER_SIZE: usize = 1024 * 1024;
+const MAX_REMOTE_FINGERPRINT_CACHE_ENTRIES: usize = 16;
 static LATEST_CACHE_FINGERPRINT: AtomicU64 = AtomicU64::new(0);
 /// 当前仍在生效的编译结果。指纹一致时直接复用，省掉一次数十 MiB 的缓存反序列化。
-/// 只持有 Weak：运行实例释放规则后记录自然失效，不会留下常驻内存。
-static ACTIVE_RULES: Mutex<Option<(u64, Weak<CompiledRules>)>> = Mutex::new(None);
+/// 只持有 Weak：运行实例释放规则后记录自然失效，不会留下常驻内存；按指纹保留多条活跃引用，
+/// 避免并发测试或多实例短时切换互相覆盖。
+static ACTIVE_RULES: Mutex<Vec<(u64, Weak<CompiledRules>)>> = Mutex::new(Vec::new());
 /// 当前生效结果里的纯远程清单层。只改自定义规则时直接复用，不再反序列化整份缓存。
-static ACTIVE_REMOTE_RULES: Mutex<Option<(u64, Weak<CompiledRules>)>> = Mutex::new(None);
+static ACTIVE_REMOTE_RULES: Mutex<Vec<(u64, Weak<CompiledRules>)>> = Mutex::new(Vec::new());
 /// 同一进程内文件元数据未变化时复用内容指纹，避免每次保存配置都重读数十 MiB 清单。
-static REMOTE_FINGERPRINT_CACHE: Mutex<Option<CachedRemoteFingerprint>> = Mutex::new(None);
+static REMOTE_FINGERPRINT_CACHE: Mutex<Vec<CachedRemoteFingerprint>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy)]
 struct CachedRemoteFingerprint {
@@ -44,7 +48,9 @@ struct CachedRemoteFingerprint {
 #[cfg(test)]
 pub(crate) static RULE_LOAD_TEST_GUARD: Mutex<()> = Mutex::new(());
 #[cfg(test)]
-static FINGERPRINT_HASHED_BYTES: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static FINGERPRINT_HASHED_BYTES: Cell<u64> = const { Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuleLoadSource {
@@ -153,42 +159,45 @@ pub(crate) fn load_or_compile_rules(data_dir: &Path, app_config: &AppConfig) -> 
 /// 由调用方回落到磁盘缓存或重新编译。
 fn reuse_active_rules(fingerprint: u64) -> Option<Arc<CompiledRules>> {
     let active = ACTIVE_RULES.lock().ok()?;
-    let (active_fingerprint, rules) = active.as_ref()?;
-    if *active_fingerprint != fingerprint {
-        return None;
-    }
-    rules.upgrade()
+    active
+        .iter()
+        .rev()
+        .find(|(active_fingerprint, _)| *active_fingerprint == fingerprint)
+        .and_then(|(_, rules)| rules.upgrade())
 }
 
 fn remember_active_rules(fingerprint: u64, rules: &Arc<CompiledRules>) {
     if let Ok(mut active) = ACTIVE_RULES.lock() {
-        *active = Some((fingerprint, Arc::downgrade(rules)));
+        active.retain(|(fp, weak)| *fp != fingerprint && weak.strong_count() > 0);
+        active.push((fingerprint, Arc::downgrade(rules)));
     }
 }
 
 fn reuse_remote_rules(fingerprint: u64) -> Option<Arc<CompiledRules>> {
     let active = ACTIVE_REMOTE_RULES.lock().ok()?;
-    let (active_fingerprint, rules) = active.as_ref()?;
-    (*active_fingerprint == fingerprint)
-        .then(|| rules.upgrade())
-        .flatten()
+    active
+        .iter()
+        .rev()
+        .find(|(active_fingerprint, _)| *active_fingerprint == fingerprint)
+        .and_then(|(_, rules)| rules.upgrade())
 }
 
 fn remember_remote_rules(fingerprint: u64, rules: &Arc<CompiledRules>) {
     if let Ok(mut active) = ACTIVE_REMOTE_RULES.lock() {
-        *active = Some((fingerprint, Arc::downgrade(rules)));
+        active.retain(|(fp, weak)| *fp != fingerprint && weak.strong_count() > 0);
+        active.push((fingerprint, Arc::downgrade(rules)));
     }
 }
 
 pub(crate) fn forget_active_rules() {
     if let Ok(mut active) = ACTIVE_RULES.lock() {
-        *active = None;
+        active.clear();
     }
     if let Ok(mut active) = ACTIVE_REMOTE_RULES.lock() {
-        *active = None;
+        active.clear();
     }
     if let Ok(mut cached) = REMOTE_FINGERPRINT_CACHE.lock() {
-        *cached = None;
+        cached.clear();
     }
 }
 
@@ -265,8 +274,7 @@ fn is_rule_cache_file(file_name: &str) -> bool {
 fn remote_rules_fingerprint(data_dir: &Path, app_config: &AppConfig) -> u64 {
     let manifest = remote_rules_manifest(data_dir, app_config);
     if let Ok(cache) = REMOTE_FINGERPRINT_CACHE.lock()
-        && let Some(cached) = *cache
-        && cached.manifest == manifest
+        && let Some(cached) = cache.iter().rev().find(|entry| entry.manifest == manifest)
     {
         return cached.fingerprint;
     }
@@ -302,7 +310,12 @@ fn remote_rules_fingerprint(data_dir: &Path, app_config: &AppConfig) -> u64 {
 
     let fingerprint = fingerprint.finish();
     if let Ok(mut cache) = REMOTE_FINGERPRINT_CACHE.lock() {
-        *cache = Some(CachedRemoteFingerprint {
+        cache.retain(|entry| entry.manifest != manifest);
+        if cache.len() >= MAX_REMOTE_FINGERPRINT_CACHE_ENTRIES {
+            let overflow = cache.len() + 1 - MAX_REMOTE_FINGERPRINT_CACHE_ENTRIES;
+            cache.drain(0..overflow);
+        }
+        cache.push(CachedRemoteFingerprint {
             manifest,
             fingerprint,
         });
@@ -364,7 +377,8 @@ fn hash_reader(fingerprint: &mut Fnv1a64, reader: &mut impl Read) {
             Ok(0) | Err(_) => return,
             Ok(read) => {
                 #[cfg(test)]
-                FINGERPRINT_HASHED_BYTES.fetch_add(read as u64, Ordering::Relaxed);
+                FINGERPRINT_HASHED_BYTES
+                    .with(|bytes| bytes.set(bytes.get().saturating_add(read as u64)));
                 fingerprint.write(&buffer[..read]);
             }
         }
@@ -565,15 +579,15 @@ mod tests {
         let config = sample_config("");
         forget_active_rules();
 
-        FINGERPRINT_HASHED_BYTES.store(0, Ordering::Relaxed);
+        FINGERPRINT_HASHED_BYTES.with(|bytes| bytes.set(0));
         let first = remote_rules_fingerprint(&dir, &config);
-        assert!(FINGERPRINT_HASHED_BYTES.load(Ordering::Relaxed) > 0);
+        assert!(FINGERPRINT_HASHED_BYTES.with(Cell::get) > 0);
 
-        FINGERPRINT_HASHED_BYTES.store(0, Ordering::Relaxed);
+        FINGERPRINT_HASHED_BYTES.with(|bytes| bytes.set(0));
         let reused = remote_rules_fingerprint(&dir, &config);
         assert_eq!(first, reused);
         assert_eq!(
-            FINGERPRINT_HASHED_BYTES.load(Ordering::Relaxed),
+            FINGERPRINT_HASHED_BYTES.with(Cell::get),
             0,
             "元数据未变时不应重新读取清单正文"
         );
@@ -583,10 +597,10 @@ mod tests {
             format!("{content}||changed.example^\n"),
         )
         .expect("filter should update");
-        FINGERPRINT_HASHED_BYTES.store(0, Ordering::Relaxed);
+        FINGERPRINT_HASHED_BYTES.with(|bytes| bytes.set(0));
         let changed = remote_rules_fingerprint(&dir, &config);
         assert_ne!(changed, first);
-        assert!(FINGERPRINT_HASHED_BYTES.load(Ordering::Relaxed) > 0);
+        assert!(FINGERPRINT_HASHED_BYTES.with(Cell::get) > 0);
 
         fs::remove_dir_all(dir).expect("temporary directory should remove");
     }

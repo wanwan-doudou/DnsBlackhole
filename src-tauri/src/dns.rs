@@ -1,5 +1,15 @@
+#![cfg_attr(
+    all(
+        feature = "desktop",
+        not(feature = "system-service"),
+        any(target_os = "linux", target_os = "macos")
+    ),
+    allow(dead_code)
+)]
+
 mod access;
 mod cache;
+mod client_names;
 mod client_policy;
 mod diagnostics;
 mod filter_runtime;
@@ -14,15 +24,20 @@ pub(crate) mod security_events;
 mod server;
 pub(crate) mod stats;
 mod task_pool;
+mod trace;
 mod upstream;
 mod upstream_routes;
 mod worker;
 
+pub(crate) use access::ClientAccess;
+pub(crate) use client_names::{PtrCache, PtrResolvers};
+pub(crate) use client_policy::ClientFilteringPolicies;
 pub(crate) use diagnostics::{DnsDiagnosticReport, run_dns_diagnostic};
 pub(crate) use filter_runtime::{
     FilterRuntime, build_filter_runtime_with_rules, current_filter_runtime, replace_filter_runtime,
 };
 pub(crate) use protocol::{DnsResponseAnswer, DnsResponseSummary};
+pub(crate) use trace::{EnhancedDnsDiagnosticReport, TraceRequest, trace};
 // 这两个只给 lib.rs 里 desktop 的规则加载测试用
 #[cfg(all(test, feature = "desktop"))]
 pub(crate) use rule_cache::{RULE_LOAD_TEST_GUARD, forget_active_rules};
@@ -33,13 +48,14 @@ pub(crate) use rule_cache::{RuleLoadSource, clear_rule_cache, load_or_compile_ru
 pub use rules::RuleAnalysis;
 pub use rules::{RuleSummary, analyze_rules, summarize_rules};
 pub(crate) use security_events::flush_security_events;
+pub(crate) use server::ClearQueryData;
 pub use server::DnsServer;
+pub(crate) use stats::SECURITY_EVENT_CAPACITY;
 pub(crate) use stats::apply_cache_stats;
 pub use stats::{
     DnsStats, DnsTransport, RuntimeStatus, SecurityEvent, SecurityEventType, TrafficBucket,
     TrafficTotals, UpstreamLatencyStat, UpstreamRequestStat, empty_status,
 };
-pub(crate) use stats::SECURITY_EVENT_CAPACITY;
 // Web 管理认证自己落盘安全事件，只借用内存队列的聚合逻辑。
 #[cfg(any(
     all(feature = "web-admin", target_os = "linux"),
@@ -63,12 +79,12 @@ mod tests {
         cache::{DnsCache, DnsCacheConfig, QueryCacheKey, cache_ttl_seconds},
         protocol::{
             BlockingPolicy, DNS_HEADER_LEN, RCODE_NXDOMAIN, RCODE_REFUSED, TYPE_A, TYPE_ANY,
-            TYPE_CNAME, TYPE_SOA,
-            build_block_response, build_dnsrewrite_response, build_error_response,
-            build_rewrite_response, extract_response_ips, normalize_cached_response, parse_query,
-            parse_question, prepare_cached_response, read_u16, response_is_truncated,
-            response_min_record_ttl, response_security_data, summarize_response,
-            truncate_response_for_udp, udp_payload_size, validate_response_for_query,
+            TYPE_CNAME, TYPE_SOA, build_block_response, build_dnsrewrite_response,
+            build_error_response, build_rewrite_response, extract_response_ips,
+            normalize_cached_response, parse_query, parse_question, prepare_cached_response,
+            read_u16, response_is_truncated, response_min_record_ttl, response_security_data,
+            summarize_response, truncate_response_for_udp, udp_payload_size,
+            validate_response_for_query,
         },
         rewrites::compile_rewrites,
         rules::{

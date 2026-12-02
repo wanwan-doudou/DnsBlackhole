@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use tauri::{
-    AppHandle, Emitter, Manager,
+    AppHandle, Emitter, Listener, Manager,
     menu::{MenuBuilder, MenuItem, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -122,7 +122,34 @@ impl TrayLocale {
     }
 }
 
+const NAV_ITEMS: [(&str, &str, &str); 4] = [
+    ("overview", "概览", "Overview"),
+    ("logs", "查询日志", "Query logs"),
+    ("diagnostics", "诊断与安全", "Diagnostics and security"),
+    ("settings", "设置与关于", "Settings and about"),
+];
+
+#[derive(Default)]
+struct Navigation {
+    ready: bool,
+    pending: std::collections::VecDeque<String>,
+}
+impl Navigation {
+    fn deliver(&mut self, mut emit: impl FnMut(&str) -> bool) {
+        while self.ready && self.pending.front().is_some_and(|view| emit(view)) {
+            self.pending.pop_front();
+        }
+    }
+}
+pub(crate) fn page_loading(app: &AppHandle) {
+    if let Some(nav) = app.try_state::<Mutex<Navigation>>()
+        && let Ok(mut nav) = nav.lock()
+    {
+        nav.ready = false;
+    }
+}
 struct TrayRuntimeMenu {
+    navigation: Vec<MenuItem<tauri::Wry>>,
     status: MenuItem<tauri::Wry>,
     pause_5m: MenuItem<tauri::Wry>,
     pause_30m: MenuItem<tauri::Wry>,
@@ -154,7 +181,20 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .enabled(false)
         .build(app)?;
     let quit = MenuItemBuilder::with_id("quit", locale.quit()).build(app)?;
-    let menu = MenuBuilder::new(app)
+    let navigation = NAV_ITEMS
+        .iter()
+        .map(|(id, zh, _)| MenuItemBuilder::with_id(*id, *zh).build(app))
+        .collect::<tauri::Result<Vec<_>>>()?;
+    app.manage(Mutex::new(Navigation::default()));
+    let handle = app.clone();
+    app.listen("ui-ready", move |_| {
+        let nav = handle.state::<Mutex<Navigation>>();
+        if let Ok(mut nav) = nav.lock() {
+            nav.ready = true;
+            nav.deliver(|view| handle.emit_to("main", "navigate-view", view).is_ok());
+        }
+    });
+    let mut menu = MenuBuilder::new(app)
         .item(&status)
         .separator()
         .item(&pause_5m)
@@ -162,12 +202,14 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .item(&pause_1h)
         .item(&resume)
         .separator()
-        .item(&show)
-        .separator()
-        .item(&quit)
-        .build()?;
+        .item(&show);
+    for item in &navigation {
+        menu = menu.item(item);
+    }
+    let menu = menu.separator().item(&quit).build()?;
 
     app.manage(TrayRuntimeMenu {
+        navigation,
         status,
         pause_5m,
         pause_30m,
@@ -187,7 +229,15 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             "show" => show_main_window(app),
             "quit" => app.exit(0),
             "pause_5m" | "pause_30m" | "pause_1h" | "resume" => {
-                let _ = app.emit("tray-protection-action", event.id().as_ref());
+                crate::desktop::health::action(app, event.id().as_ref());
+            }
+            view if NAV_ITEMS.iter().any(|(id, _, _)| *id == view) => {
+                show_main_window(app);
+                let nav = app.state::<Mutex<Navigation>>();
+                if let Ok(mut nav) = nav.lock() {
+                    nav.pending.push_back(view.into());
+                    nav.deliver(|v| app.emit_to("main", "navigate-view", v).is_ok());
+                }
             }
             _ => {}
         })
@@ -221,6 +271,9 @@ pub fn set_locale(app: &AppHandle, tag: &str) -> tauri::Result<()> {
             return Ok(());
         }
         *current = locale;
+    }
+    for (item, (_, zh, en)) in menu.navigation.iter().zip(NAV_ITEMS) {
+        item.set_text(if locale == TrayLocale::ZhCn { zh } else { en })?;
     }
     menu.show.set_text(locale.show())?;
     menu.quit.set_text(locale.quit())?;
@@ -295,5 +348,26 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cold_navigation_replays_in_order_and_retains_failed_delivery() {
+        let mut nav = Navigation::default();
+        nav.pending.extend(["logs".into(), "settings".into()]);
+        nav.deliver(|_| panic!("前端尚未就绪"));
+        nav.ready = true;
+        nav.deliver(|_| false);
+        assert_eq!(nav.pending.len(), 2);
+        let mut delivered = Vec::new();
+        nav.deliver(|s| {
+            delivered.push(s.to_owned());
+            true
+        });
+        assert_eq!(delivered, ["logs", "settings"]);
+        assert!(nav.pending.is_empty());
     }
 }

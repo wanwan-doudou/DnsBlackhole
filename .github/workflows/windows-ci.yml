@@ -31,7 +31,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
 
       - uses: Swatinem/rust-cache@v2
@@ -48,8 +48,14 @@ jobs:
       - name: 前端单元测试
         run: pnpm test
 
-      - name: 英文字典覆盖检查
-        run: python scripts/check-i18n.py
+      - name: 前端静态防回归检查
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/check-i18n.py
+          python scripts/check-controls.py
+          python scripts/check-api-parity.py
 
       - name: Rust 格式检查
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
@@ -65,3 +71,60 @@ jobs:
       # cargo bench --manifest-path src-tauri/Cargo.toml --features bench --bench dns_hot_path
       - name: 性能基准编译检查
         run: cargo bench --manifest-path src-tauri/Cargo.toml --features bench --bench dns_hot_path --no-run
+
+  build-msi:
+    name: 构建 Windows x64 MSI 安装包
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: windows-ci-msi
+
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建 Windows x64 MSI 安装包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $configPath = Join-Path $env:RUNNER_TEMP "tauri-ci-msi.json"
+          [IO.File]::WriteAllText(
+            $configPath,
+            '{"bundle":{"createUpdaterArtifacts":false}}',
+            [Text.UTF8Encoding]::new($false)
+          )
+          pnpm tauri build --ci --bundles msi --config $configPath
+
+      - name: 校验 MSI 安装包产物
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content "package.json" -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          $msiPath = "src-tauri/target/release/bundle/msi/DnsBlackhole_${version}_x64_en-US.msi"
+          if (-not (Test-Path -LiteralPath $msiPath)) {
+            throw "MSI 安装包产物不存在: $msiPath"
+          }
+          $item = Get-Item -LiteralPath $msiPath
+          if ($item.Length -le 0) {
+            throw "MSI 安装包产物为空: $msiPath"
+          }
+          Write-Host "MSI 产物校验通过: $($item.FullName) ($($item.Length) bytes)"
+
+      - name: 上传 Windows MSI artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: DnsBlackhole-windows-x64-msi
+          path: src-tauri/target/release/bundle/msi/DnsBlackhole_*_x64_en-US.msi
+          if-no-files-found: error

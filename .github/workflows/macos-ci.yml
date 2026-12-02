@@ -47,7 +47,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
 
       - uses: Swatinem/rust-cache@v2
@@ -64,8 +64,11 @@ jobs:
       - name: 前端单元测试
         run: pnpm test
 
-      - name: 英文字典覆盖检查
-        run: python scripts/check-i18n.py
+      - name: 前端静态防回归检查
+        run: |
+          python scripts/check-i18n.py
+          python scripts/check-controls.py
+          python scripts/check-api-parity.py
 
       - name: 构建 macOS 后台服务 sidecar
         run: bash scripts/build-macos-service.sh
@@ -97,7 +100,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version-file: .node-version
           cache: pnpm
 
       - name: 安装 Rust 双架构目标
@@ -217,7 +220,7 @@ jobs:
           NODE
 
       - name: 上传 macOS Release artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: DnsBlackhole-macos-universal-release
           path: |

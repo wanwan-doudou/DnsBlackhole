@@ -344,6 +344,7 @@ fn build_doh_client_with_resolver(
         .port_or_known_default()
         .ok_or_else(|| "DoH 地址缺少有效端口".to_string())?;
     let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(UPSTREAM_TIMEOUT)
         .connect_timeout(UPSTREAM_TIMEOUT)
         .pool_idle_timeout(Some(DOH_CLIENT_POOL_IDLE_TIMEOUT))
@@ -1327,7 +1328,7 @@ fn format_upstream(upstream: &RuntimeUpstream) -> String {
     upstream.label.clone()
 }
 
-fn format_upstream_server(server: &UpstreamServer) -> String {
+pub(super) fn format_upstream_server(server: &UpstreamServer) -> String {
     match server {
         UpstreamServer::Udp(addr) => addr.to_string(),
         UpstreamServer::UdpHostname { hostname, port } => format!("{hostname}:{port}"),
@@ -1531,6 +1532,9 @@ fn forward_doh(
         .error_for_status()
         .map_err(|e| format!("DoH 上游返回错误：{e}"))?;
 
+    if !response.status().is_success() {
+        return Err(format!("DoH 上游返回非成功状态：{}", response.status()));
+    }
     validate_doh_response_headers(response.headers())?;
     let mut response = read_limited_doh_body(&mut response)?;
     if response.len() >= 2 && query.len() >= 2 {
@@ -1788,6 +1792,39 @@ mod tests {
         assert!(!is_probe_allowed("fc00::1".parse().unwrap()));
         assert!(is_probe_allowed("8.8.8.8".parse().unwrap()));
         assert!(is_probe_allowed("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn doh_rejects_redirect_response_without_contacting_location() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/dns-query", listener.local_addr().unwrap());
+        let location = target.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{location}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let client = build_doh_client(&url, &[]).unwrap();
+        let error = forward_doh(
+            &[0; 12],
+            &url,
+            &client,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap_err();
+        assert!(error.contains("307"), "{error}");
+        target.set_nonblocking(true).unwrap();
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.join().unwrap();
     }
 
     #[test]

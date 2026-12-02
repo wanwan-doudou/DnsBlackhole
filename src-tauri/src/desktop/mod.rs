@@ -1,0 +1,156 @@
+mod commands;
+pub(crate) mod health;
+mod platform;
+#[cfg(test)]
+mod tests;
+use crate::{config::AppConfig, performance, privileged_bridge, tray};
+use std::{io, time::Instant};
+use tauri::WindowEvent;
+use tauri_plugin_autostart::MacosLauncher;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let application_started = Instant::now();
+    #[cfg(target_os = "macos")]
+    // Universal 安装包同时覆盖 Apple Silicon 与 Intel，使用固定目标读取同一份更新清单。
+    let updater = tauri_plugin_updater::Builder::new().target("darwin-universal");
+    #[cfg(not(target_os = "macos"))]
+    let updater = tauri_plugin_updater::Builder::new();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(updater.build())
+        .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![
+            commands::record_frontend_timing,
+            commands::analyze_custom_rules,
+            commands::export_config_file,
+            commands::import_config_file,
+            commands::export_diagnostic_file,
+            commands::export_query_log_file,
+            commands::detect_system_proxy,
+            commands::get_config,
+            commands::get_storage_info,
+            commands::inspect_data_storage_target,
+            commands::request_data_migration,
+            commands::get_macos_service_status,
+            commands::install_macos_service,
+            commands::uninstall_macos_service,
+            commands::open_macos_service_settings,
+            commands::get_windows_service_status,
+            commands::install_windows_service,
+            commands::uninstall_windows_service,
+            commands::get_windows_system_dns_status,
+            commands::take_over_windows_system_dns,
+            commands::restore_windows_system_dns,
+            commands::replace_unmanaged_windows_system_dns,
+            commands::restore_windows_system_dns_with_fallback,
+            commands::get_linux_system_dns_status,
+            commands::take_over_linux_system_dns,
+            commands::restore_linux_system_dns,
+            commands::save_config,
+            commands::get_status,
+            commands::get_query_logs,
+            commands::apply_query_log_rule,
+            commands::run_dns_diagnostic,
+            commands::clear_query_logs,
+            commands::clear_statistics,
+            commands::clear_security_events,
+            commands::update_filters,
+            commands::get_filter_update_progress,
+            commands::cancel_filter_update,
+            commands::start_dns,
+            commands::stop_dns,
+            commands::pause_protection,
+            commands::resume_protection,
+            commands::set_tray_runtime_status,
+            commands::set_tray_locale,
+            commands::clear_dns_cache,
+            commands::clear_filter_cache,
+            commands::get_platform_info,
+            commands::get_protection_health,
+            commands::diagnose_dns,
+            commands::get_client_insights,
+            commands::get_preset_catalog,
+            commands::get_macos_system_dns_status,
+            commands::take_over_macos_system_dns,
+            commands::restore_macos_system_dns,
+            commands::restore_macos_system_dns_with_fallback
+        ])
+        .setup(move |app| {
+            let setup_started = Instant::now();
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+            {
+                let started = Instant::now();
+                app.handle()
+                    .plugin(tauri_plugin_autostart::init(
+                        MacosLauncher::LaunchAgent,
+                        None,
+                    ))
+                    .map_err(|error| {
+                        io::Error::other(format!("开机自启插件初始化失败：{error}"))
+                    })?;
+                performance::log("GUI 启动", "开机自启插件", started);
+            }
+
+            tray::create(app.handle())?;
+            health::start(app.handle());
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                #[cfg(all(windows, debug_assertions))]
+                if let Err(e) = platform::cleanup_legacy_debug_autostart(&handle) {
+                    eprintln!("{e}");
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    privileged_bridge::cleanup_legacy_launch_agent();
+                    if let Err(e) = privileged_bridge::ensure_macos_service_current() {
+                        eprintln!("{e}");
+                    }
+                }
+                #[cfg(windows)]
+                if let Err(e) = privileged_bridge::ensure_windows_service_current() {
+                    eprintln!("{e}");
+                }
+                if let Ok(config) = privileged_bridge::ServiceClient::call::<_, AppConfig>(
+                    "get_config",
+                    &serde_json::json!({}),
+                ) && let Err(e) =
+                    platform::apply_autostart_config(&handle, config.launch_at_startup)
+                {
+                    eprintln!("{e}");
+                }
+                health::notify(&handle);
+            });
+            performance::log("GUI 启动", "setup 总计", setup_started);
+            performance::log("GUI 启动", "进程启动至 setup 完成", application_started);
+            Ok(())
+        })
+        .on_page_load(|webview, page| {
+            if webview.label() == "main"
+                && matches!(page.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                use tauri::Manager;
+                tray::page_loading(webview.app_handle());
+            }
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, _event| {
+            // macOS 关闭窗口后点击 Dock 图标应恢复主窗口
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                tray::show_main_window(_app);
+            }
+        });
+}

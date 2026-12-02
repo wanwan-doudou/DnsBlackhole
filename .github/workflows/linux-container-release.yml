@@ -250,7 +250,7 @@ jobs:
 
       - name: 上传容器发布元数据
         if: inputs.publish
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: DnsBlackhole-linux-amd64-container-metadata
           path: container-release.json

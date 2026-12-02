@@ -11,6 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::config::AppConfig;
 use serde::{Deserialize, Serialize};
 use windows_sys::{
     Win32::{
@@ -144,17 +145,38 @@ struct DnsInterfaceApi {
     free: unsafe extern "system" fn(*mut DNS_INTERFACE_SETTINGS),
 }
 
-pub(crate) fn system_dns_status(default_data_dir: &Path) -> Result<WindowsSystemDnsStatus, String> {
-    let _guard = SYSTEM_DNS_OPERATION_LOCK
+pub(crate) fn lock_operations() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    SYSTEM_DNS_OPERATION_LOCK
         .lock()
-        .map_err(|_| "系统 DNS 操作锁已损坏".to_string())?;
+        .map_err(|_| "系统 DNS 操作锁已损坏".to_string())
+}
+
+pub(crate) fn validate_managed_config(data_dir: &Path, config: &AppConfig) -> Result<(), String> {
+    if system_dns_is_managed(data_dir) {
+        if !config.enabled {
+            return Err(
+                "系统 DNS 正由 DnsBlackhole 接管，请先恢复原 DNS，再关闭自动运行".to_string(),
+            );
+        }
+        validate_system_dns_config(config)
+            .map_err(|error| format!("系统 DNS 正由 DnsBlackhole 接管，请先恢复原 DNS。{error}"))?;
+    }
+    Ok(())
+}
+
+use super::validate_system_dns_config;
+
+pub(crate) fn system_dns_status(default_data_dir: &Path) -> Result<WindowsSystemDnsStatus, String> {
+    let _guard = lock_operations()?;
     system_dns_status_unlocked(default_data_dir)
 }
 
 pub(crate) fn system_dns_is_managed(default_data_dir: &Path) -> bool {
     let path = backup_path(default_data_dir);
-    if !path.exists() {
-        return false;
+    match path.try_exists() {
+        Ok(false) => return false,
+        Err(_) => return true,
+        Ok(true) => {}
     }
     let backup_uses_local_dns = read_backup(&path)
         .and_then(|backup| {
@@ -179,9 +201,7 @@ pub(crate) fn system_dns_is_managed(default_data_dir: &Path) -> bool {
 pub(crate) fn take_over_system_dns(
     default_data_dir: &Path,
 ) -> Result<WindowsSystemDnsStatus, String> {
-    let _guard = SYSTEM_DNS_OPERATION_LOCK
-        .lock()
-        .map_err(|_| "系统 DNS 操作锁已损坏".to_string())?;
+    let _guard = lock_operations()?;
     let backup_path = backup_path(default_data_dir);
     let adapters = active_physical_adapters()?;
     if adapters.is_empty() {
@@ -241,6 +261,12 @@ pub(crate) fn take_over_system_dns(
                 if current == local {
                     continue;
                 }
+                changes.push(AppliedChange {
+                    guid: adapter.guid,
+                    name: adapter.name.clone(),
+                    family,
+                    original_settings: current,
+                });
                 set_dns_settings(adapter.guid, family, &local).map_err(|error| {
                     format!(
                         "设置网卡“{}”的 {} DNS 失败：{error}",
@@ -248,26 +274,19 @@ pub(crate) fn take_over_system_dns(
                         family_name(family)
                     )
                 })?;
-                changes.push(AppliedChange {
-                    guid: adapter.guid,
-                    name: adapter.name.clone(),
-                    family,
-                    original_settings: current,
-                });
             }
         }
         Ok(())
     })();
 
     if let Err(error) = result {
-        let rollback_errors = rollback_changes(&changes);
-        let backup_error = match previous_backup {
-            Some(previous) => write_backup(default_data_dir, &previous).err(),
-            None => fs::remove_file(&backup_path)
-                .err()
-                .map(|error| error.to_string()),
+        let (failed, mut recovery_errors) = rollback_changes(&changes);
+        let retained = backup_after_rollback(previous_backup, &backup, &failed);
+        let backup_error = if retained.adapters.is_empty() {
+            fs::remove_file(&backup_path).err().map(|e| e.to_string())
+        } else {
+            write_backup(default_data_dir, &retained).err()
         };
-        let mut recovery_errors = rollback_errors;
         if let Some(backup_error) = backup_error {
             recovery_errors.push(format!("恢复 DNS 备份失败：{backup_error}"));
         }
@@ -286,9 +305,7 @@ pub(crate) fn take_over_system_dns(
 pub(crate) fn restore_system_dns(
     default_data_dir: &Path,
 ) -> Result<WindowsSystemDnsStatus, String> {
-    let _guard = SYSTEM_DNS_OPERATION_LOCK
-        .lock()
-        .map_err(|_| "系统 DNS 操作锁已损坏".to_string())?;
+    let _guard = lock_operations()?;
     restore_system_dns_unlocked(default_data_dir)
 }
 
@@ -296,9 +313,7 @@ pub(crate) fn replace_unmanaged_local_dns(
     default_data_dir: &Path,
     params: &WindowsSystemDnsFallbackParams,
 ) -> Result<WindowsSystemDnsStatus, String> {
-    let _guard = SYSTEM_DNS_OPERATION_LOCK
-        .lock()
-        .map_err(|_| "系统 DNS 操作锁已损坏".to_string())?;
+    let _guard = lock_operations()?;
     if backup_path(default_data_dir).exists() {
         return Err("已经存在原 DNS 备份，请直接恢复原 DNS".to_string());
     }
@@ -354,7 +369,7 @@ pub(crate) fn replace_unmanaged_local_dns(
     })();
 
     if let Err(error) = result {
-        let rollback_errors = rollback_changes(&changes);
+        let (_, rollback_errors) = rollback_changes(&changes);
         if rollback_errors.is_empty() {
             return Err(format!("{error}。已自动恢复本次修改"));
         }
@@ -371,9 +386,7 @@ pub(crate) fn restore_system_dns_with_fallback(
     default_data_dir: &Path,
     params: &WindowsSystemDnsFallbackParams,
 ) -> Result<WindowsSystemDnsStatus, String> {
-    let _guard = SYSTEM_DNS_OPERATION_LOCK
-        .lock()
-        .map_err(|_| "系统 DNS 操作锁已损坏".to_string())?;
+    let _guard = lock_operations()?;
     let path = backup_path(default_data_dir);
     if !path.exists() {
         return Err("没有可替换的系统 DNS 备份".to_string());
@@ -407,7 +420,7 @@ pub(crate) fn restore_system_dns_with_fallback(
     })();
 
     if let Err(error) = result {
-        let rollback_errors = rollback_changes(&changes);
+        let (_, rollback_errors) = rollback_changes(&changes);
         if rollback_errors.is_empty() {
             return Err(format!("{error}。已自动恢复本次修改"));
         }
@@ -423,9 +436,7 @@ pub(crate) fn restore_system_dns_with_fallback(
 }
 
 pub(crate) fn restore_system_dns_if_managed(default_data_dir: &Path) -> Result<(), String> {
-    let _guard = SYSTEM_DNS_OPERATION_LOCK
-        .lock()
-        .map_err(|_| "系统 DNS 操作锁已损坏".to_string())?;
+    let _guard = lock_operations()?;
     if backup_path(default_data_dir).exists() {
         restore_system_dns_unlocked(default_data_dir)?;
     }
@@ -453,13 +464,15 @@ fn restore_system_dns_unlocked(default_data_dir: &Path) -> Result<WindowsSystemD
                     continue;
                 }
             };
-            // 用户在软件外修改过的地址优先，不用历史备份覆盖新配置。
-            if !should_restore_original(&current, family) {
-                continue;
-            }
-            if let Err(error) =
-                set_dns_settings(guid, family, &backup_family_settings(adapter, family))
-            {
+            let original = backup_family_settings(adapter, family);
+            let result = should_restore_original(&current, &original, family).and_then(|restore| {
+                if restore {
+                    set_dns_settings(guid, family, &original)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = result {
                 errors.push(format!(
                     "网卡“{}”的 {} DNS：{error}",
                     adapter.interface_name,
@@ -637,8 +650,18 @@ fn local_dns_server(family: AddressFamily) -> &'static str {
     }
 }
 
-fn should_restore_original(current: &DnsFamilySettings, family: AddressFamily) -> bool {
-    current.contains(local_dns_server(family))
+fn should_restore_original(
+    current: &DnsFamilySettings,
+    original: &DnsFamilySettings,
+    family: AddressFamily,
+) -> Result<bool, String> {
+    if current == original {
+        return Ok(false);
+    }
+    if *current == local_dns_settings(family) {
+        return Ok(true);
+    }
+    Err("DNS 配置冲突：网卡 DNS 已被修改".to_string())
 }
 
 fn fallback_dns_settings(
@@ -713,11 +736,47 @@ impl DnsFamilySettings {
     }
 }
 
-fn rollback_changes(changes: &[AppliedChange]) -> Vec<String> {
+fn backup_after_rollback(
+    previous: Option<SystemDnsBackup>,
+    prepared: &SystemDnsBackup,
+    failed: &HashSet<String>,
+) -> SystemDnsBackup {
+    let mut retained = previous.unwrap_or(SystemDnsBackup {
+        version: BACKUP_VERSION,
+        adapters: Vec::new(),
+    });
+    retained
+        .adapters
+        .retain(|a| !failed.contains(&a.interface_guid.to_ascii_lowercase()));
+    retained.adapters.extend(
+        prepared
+            .adapters
+            .iter()
+            .filter(|a| failed.contains(&a.interface_guid.to_ascii_lowercase()))
+            .cloned(),
+    );
+    retained
+}
+
+fn rollback_changes(changes: &[AppliedChange]) -> (HashSet<String>, Vec<String>) {
+    rollback_with(changes, |change| {
+        set_dns_settings(change.guid, change.family, &change.original_settings)?;
+        if read_interface_dns_settings(change.guid, change.family)? != change.original_settings {
+            return Err("回读 DNS 设置与原值不符".into());
+        }
+        Ok(())
+    })
+}
+
+fn rollback_with(
+    changes: &[AppliedChange],
+    mut restore: impl FnMut(&AppliedChange) -> Result<(), String>,
+) -> (HashSet<String>, Vec<String>) {
     let mut errors = Vec::new();
+    let mut failed = HashSet::new();
     for change in changes.iter().rev() {
-        if let Err(error) = set_dns_settings(change.guid, change.family, &change.original_settings)
-        {
+        if let Err(error) = restore(change) {
+            failed.insert(format_guid(change.guid).to_ascii_lowercase());
             errors.push(format!(
                 "网卡“{}”的 {} DNS：{error}",
                 change.name,
@@ -725,7 +784,7 @@ fn rollback_changes(changes: &[AppliedChange]) -> Vec<String> {
             ));
         }
     }
-    errors
+    (failed, errors)
 }
 
 fn active_physical_adapters() -> Result<Vec<NetworkAdapter>, String> {
@@ -1276,6 +1335,127 @@ mod tests {
         assert!(!status.uses_local_dns);
     }
 
+    fn backup_adapter(guid: u128, ip: &str) -> AdapterDnsBackup {
+        AdapterDnsBackup {
+            interface_guid: format_guid(GUID::from_u128(guid)),
+            interface_name: format!("adapter-{guid}"),
+            ipv4_servers: Some(vec![ip.into()]),
+            ipv4_profile_servers: None,
+            ipv6_servers: None,
+            ipv6_profile_servers: None,
+        }
+    }
+
+    #[test]
+    fn partial_rollback_preserves_failed_adapter_on_disk_and_previous_backups() {
+        let prepared = SystemDnsBackup {
+            version: 1,
+            adapters: vec![
+                backup_adapter(1, "9.9.9.9"),
+                backup_adapter(2, "8.8.8.8"),
+                backup_adapter(3, "1.1.1.1"),
+            ],
+        };
+        let changes = [
+            (1, AddressFamily::Ipv4),
+            (2, AddressFamily::Ipv4),
+            (2, AddressFamily::Ipv6),
+        ]
+        .map(|(id, family)| AppliedChange {
+            guid: GUID::from_u128(id),
+            name: id.to_string(),
+            family,
+            original_settings: DnsFamilySettings::default(),
+        });
+        let mut order = Vec::new();
+        let (failed, errors) = rollback_with(&changes, |change| {
+            order.push((change.name.clone(), family_name(change.family)));
+            if change.name == "2" && matches!(change.family, AddressFamily::Ipv6) {
+                Err("注入回滚失败".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            order.iter().map(|(_, family)| *family).collect::<Vec<_>>(),
+            ["IPv6", "IPv4", "IPv4"]
+        );
+        assert_eq!(errors.len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        for previous in [
+            None,
+            Some(SystemDnsBackup {
+                version: 1,
+                adapters: vec![backup_adapter(3, "4.4.4.4")],
+            }),
+        ] {
+            let has_previous = previous.is_some();
+            let retained = backup_after_rollback(previous, &prepared, &failed);
+            write_backup(dir.path(), &retained).unwrap();
+            let saved = read_backup(&backup_path(dir.path())).unwrap();
+            assert_eq!(saved.adapters.len(), 1 + usize::from(has_previous));
+            for a in saved.adapters {
+                assert_ne!(a.interface_name, "adapter-1");
+                let address = if a.interface_name == "adapter-2" {
+                    "8.8.8.8"
+                } else {
+                    "4.4.4.4"
+                };
+                assert_eq!(a.ipv4_servers.unwrap(), [address]);
+            }
+        }
+        let (failed, errors) = rollback_with(&changes, |_| Ok(()));
+        assert!(errors.is_empty());
+        assert!(
+            backup_after_rollback(None, &prepared, &failed)
+                .adapters
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn restore_conflicts_include_mixed_and_profile_dns_in_both_families() {
+        for (family, external) in [
+            (AddressFamily::Ipv4, "1.1.1.1"),
+            (AddressFamily::Ipv6, "2001:db8::42"),
+        ] {
+            let original = DnsFamilySettings::default();
+            let mut changed = local_dns_settings(family);
+            changed.name_servers.as_mut().unwrap().push(external.into());
+            assert!(
+                should_restore_original(&changed, &original, family)
+                    .unwrap_err()
+                    .contains("冲突")
+            );
+            let mut profile = local_dns_settings(family);
+            profile.profile_name_servers = Some(vec![external.into()]);
+            assert!(should_restore_original(&profile, &original, family).is_err());
+        }
+    }
+
+    #[test]
+    fn takeover_requires_both_loopback_listeners_on_port_53() {
+        let mut cfg = AppConfig {
+            enabled: true,
+            listen_ipv6: true,
+            listen_port: 53,
+            listen_host: "0.0.0.0".into(),
+            ..Default::default()
+        };
+        for ip in ["::", "::1", "0:0:0:0:0:0:0:1"] {
+            cfg.listen_ipv6_host = ip.into();
+            validate_system_dns_config(&cfg).unwrap();
+        }
+        cfg.listen_ipv6_host = "fd00::2".into();
+        assert!(validate_system_dns_config(&cfg).is_err());
+        cfg.listen_ipv6_host = "::1".into();
+        cfg.listen_ipv6 = false;
+        assert!(validate_system_dns_config(&cfg).is_err());
+        cfg.listen_ipv6 = true;
+        cfg.listen_port = 5353;
+        assert!(validate_system_dns_config(&cfg).is_err());
+    }
+
     #[test]
     fn restore_original_preserves_external_dns_changes() {
         let managed = local_dns_settings(AddressFamily::Ipv4);
@@ -1283,7 +1463,9 @@ mod tests {
             name_servers: Some(vec!["114.114.114.114".to_string()]),
             profile_name_servers: None,
         };
-        assert!(should_restore_original(&managed, AddressFamily::Ipv4));
-        assert!(!should_restore_original(&changed, AddressFamily::Ipv4));
+        let original = DnsFamilySettings::default();
+        assert!(should_restore_original(&managed, &original, AddressFamily::Ipv4).unwrap());
+        assert!(should_restore_original(&changed, &original, AddressFamily::Ipv4).is_err());
+        assert!(!should_restore_original(&original, &original, AddressFamily::Ipv4).unwrap());
     }
 }

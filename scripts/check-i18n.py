@@ -40,10 +40,15 @@ def decode(raw):
 
 def collect_used():
     used = []
-    pattern = os.path.join(ROOT, 'src', '**', '*.ts')
-    for path in sorted(glob.glob(pattern, recursive=True)):
+    files = sorted(
+        set(
+            glob.glob(os.path.join(ROOT, 'src', '**', '*.ts'), recursive=True)
+            + glob.glob(os.path.join(ROOT, 'src', '**', '*.tsx'), recursive=True)
+        )
+    )
+    for path in files:
         rel = os.path.relpath(path, ROOT).replace(os.sep, '/')
-        if rel.endswith('.test.ts') or rel.startswith('src/i18n/'):
+        if rel.endswith('.test.ts') or rel.endswith('.test.tsx') or rel.startswith('src/i18n/'):
             continue
         for m in CALL.finditer(io.open(path, encoding='utf-8').read()):
             text = decode(m.group(1))

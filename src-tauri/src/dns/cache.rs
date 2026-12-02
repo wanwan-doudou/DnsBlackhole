@@ -205,6 +205,20 @@ impl DnsCacheStore {
         }
     }
 
+    pub(super) fn peek(&self, key: &QueryCacheKey, now: u64) -> Option<(Arc<[u8]>, u64)> {
+        let shard = self.shard(key)?.read().ok()?;
+        let entry = shard.entries.get(key)?;
+        if now >= entry.expires_at
+            && (!shard.config.optimistic
+                || now - entry.expires_at > u64::from(shard.config.optimistic_max_stale_seconds))
+        {
+            return None;
+        }
+        Some((
+            Arc::clone(&entry.response),
+            entry.expires_at.saturating_sub(now),
+        ))
+    }
     pub(crate) fn lookup(&self, cache_key: &QueryCacheKey, now: u64) -> Option<RawCacheHit> {
         let result = self
             .shard(cache_key)

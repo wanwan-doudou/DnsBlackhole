@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::AppConfig,
-    service_core::{AppState, apply_listen_port_blocking, start_dns_blocking, stop_dns_blocking},
+    service_core::{AppState, SystemDnsRuntime, start_dns_blocking},
 };
 
 use super::{ServiceClient, linux_daemon::is_confirmed_container};
@@ -84,6 +84,8 @@ struct SystemDnsState {
     original_drop_in: FileSnapshot,
     managed_drop_in_sha256: String,
     managed_resolv_conf_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_runtime: Option<SystemDnsRuntime>,
     #[serde(default)]
     last_error: Option<String>,
 }
@@ -123,7 +125,11 @@ fn system_dns_status_unlocked(data_dir: &Path) -> Result<LinuxSystemDnsStatus, S
             state.desired,
             state.effective && owned,
             state.pending,
-            state.effective && !owned,
+            if state.pending {
+                !transition_files_are_owned(&state)
+            } else {
+                state.effective && !owned
+            },
             state.last_error,
         )
     } else {
@@ -131,10 +137,10 @@ fn system_dns_status_unlocked(data_dir: &Path) -> Result<LinuxSystemDnsStatus, S
     };
     let message = if conflict {
         "接管后系统 DNS 文件被其它程序修改，已停止自动覆盖".to_string()
+    } else if pending {
+        last_error.unwrap_or_else(|| "上次系统 DNS 事务未完成，需要恢复或重新接管".to_string())
     } else if effective {
         "系统 DNS 正由 DnsBlackhole 接管".to_string()
-    } else if pending {
-        "上次系统 DNS 事务未完成，需要恢复或重新接管".to_string()
     } else if let Some(error) = last_error {
         error
     } else {
@@ -167,8 +173,7 @@ fn take_over_system_dns_unlocked(state: Arc<AppState>) -> Result<LinuxSystemDnsS
     }
     require_root()?;
     inspect_environment()?;
-    let config = state.current_config()?;
-    validate_takeover_config(&config)?;
+    validate_takeover_config(&state.current_config()?)?;
 
     if let Some(existing) = read_state(&state.default_data_dir)? {
         // 被中断的事务（崩溃、关机、加固配置不当导致的失败）如果相关文件仍属本项目——
@@ -196,6 +201,12 @@ fn take_over_system_dns_unlocked(state: Arc<AppState>) -> Result<LinuxSystemDnsS
     }
     ensure_resolved_is_only_port_53_owner()?;
 
+    let _runtime = state
+        .runtime_update_lock
+        .lock()
+        .map_err(|_| "DNS 运行状态更新任务异常")?;
+    let config = state.current_config()?;
+    let original_runtime = SystemDnsRuntime::capture(&state, &config)?;
     let mut transaction = SystemDnsState {
         version: 1,
         desired: true,
@@ -205,14 +216,13 @@ fn take_over_system_dns_unlocked(state: Arc<AppState>) -> Result<LinuxSystemDnsS
         original_drop_in: capture_file(Path::new(RESOLVED_DROP_IN))?,
         managed_drop_in_sha256: sha256_hex(MANAGED_DROP_IN.as_bytes()),
         managed_resolv_conf_target: RESOLVED_RESOLV_CONF.to_string(),
+        original_runtime: Some(original_runtime),
         last_error: None,
     };
     write_state(&state.default_data_dir, &transaction)?;
 
-    // 端口回滚状态记在事务闭包外面：接管失败时要连端口一起退回去。
-    let mut restored_listen_port = None;
     let result = (|| {
-        stop_dns_blocking(Arc::clone(&state))?;
+        state.stop_current()?;
         ensure_resolved_drop_in_dir()?;
         write_atomic(
             Path::new(RESOLVED_DROP_IN),
@@ -223,38 +233,35 @@ fn take_over_system_dns_unlocked(state: Arc<AppState>) -> Result<LinuxSystemDnsS
         restart_resolved()?;
         ensure_port_53_is_free()?;
         // stub 已经让开，这时才绑得上通配 53
-        let previous_port = apply_listen_port_blocking(Arc::clone(&state), 53)?;
-        if previous_port != 53 {
-            restored_listen_port = Some(previous_port);
+        SystemDnsRuntime {
+            enabled: true,
+            listen_port: 53,
+            was_running: true,
         }
-        start_dns_blocking(Arc::clone(&state))?;
+        .apply(&state)?;
         verify_dns_runtime(&config)?;
         verify_system_resolver()?;
-        Ok::<(), String>(())
+        transaction.effective = true;
+        transaction.pending = false;
+        transaction.original_runtime = None;
+        write_state(&state.default_data_dir, &transaction)
     })();
 
     match result {
-        Ok(()) => {
-            transaction.effective = true;
-            transaction.pending = false;
-            transaction.last_error = None;
-            write_state(&state.default_data_dir, &transaction)?;
-            system_dns_status_unlocked(&state.default_data_dir)
-        }
+        Ok(()) => system_dns_status_unlocked(&state.default_data_dir),
         Err(error) => {
-            if let Some(previous_port) = restored_listen_port {
-                let _ = apply_listen_port_blocking(Arc::clone(&state), previous_port);
-            }
-            let rollback_error = rollback(&state, &transaction).err();
             transaction.desired = false;
-            transaction.effective = false;
-            transaction.pending = rollback_error.is_some();
-            transaction.last_error = Some(match rollback_error {
-                Some(rollback) => format!("接管失败：{error}；回滚失败：{rollback}"),
-                None => format!("接管失败，已恢复原系统 DNS：{error}"),
-            });
-            let _ = write_state(&state.default_data_dir, &transaction);
-            Err(transaction.last_error.clone().unwrap_or(error))
+            transaction.original_runtime = Some(original_runtime);
+            let rollback =
+                original_runtime.rollback(&state, || restore_files_and_resolver(&mut transaction));
+            let message = match finish_restore(&mut transaction, rollback) {
+                Ok(()) => format!("接管失败，已恢复原系统 DNS 及服务运行态：{error}"),
+                Err(reason) => format!("接管失败：{error}；回滚未完成：{reason}"),
+            };
+            transaction.last_error = Some(message.clone());
+            write_state(&state.default_data_dir, &transaction)
+                .map_err(|reason| format!("{message}；记录回滚状态失败：{reason}"))?;
+            Err(message)
         }
     }
 }
@@ -276,24 +283,28 @@ fn restore_system_dns_unlocked(
     }
     require_root()?;
     let data_dir = state.default_data_dir.as_path();
-    let Some(mut transaction) = read_state(data_dir)? else {
+    let Some(mut transaction) = restorable_state(data_dir, preserve_desired)? else {
         return system_dns_status_unlocked(data_dir);
     };
-    if (transaction.effective || transaction.pending) && !transition_files_are_owned(&transaction) {
-        return Err("系统 DNS 文件在接管后被外部修改，拒绝静默覆盖，请先人工检查".to_string());
-    }
 
+    let _runtime = state
+        .runtime_update_lock
+        .lock()
+        .map_err(|_| "DNS 运行状态更新任务异常")?;
     begin_restore(&mut transaction, preserve_desired);
     write_state(data_dir, &transaction)?;
-    stop_dns_blocking(Arc::clone(state))?;
-    restore_files(&transaction)?;
-    finish_restore(&mut transaction);
-    write_state(data_dir, &transaction)?;
-
-    if let Err(error) = reload_and_verify_resolver() {
-        transaction.last_error = Some(format!("原系统 DNS 文件已恢复，但{error}"));
-        write_state(data_dir, &transaction)?;
-    }
+    let result = if let Some(original) = transaction.original_runtime {
+        original.rollback(state, || restore_files_and_resolver(&mut transaction))
+    } else {
+        SystemDnsRuntime {
+            enabled: false,
+            listen_port: state.current_config()?.listen_port,
+            was_running: false,
+        }
+        .apply(state)
+        .and_then(|()| restore_files_and_resolver(&mut transaction))
+    };
+    persist_restore_result(data_dir, &mut transaction, result)?;
     system_dns_status_unlocked(data_dir)
 }
 
@@ -316,27 +327,15 @@ pub(crate) fn restore_system_dns_offline(
                 .to_string(),
         );
     }
-    let Some(mut transaction) = read_state(data_dir)? else {
+    let Some(mut transaction) = restorable_state(data_dir, preserve_desired)? else {
         return system_dns_status_unlocked(data_dir);
     };
-    if !transaction.desired && !transaction.effective && !transaction.pending {
-        return system_dns_status_unlocked(data_dir);
-    }
-    if (transaction.effective || transaction.pending) && !transition_files_are_owned(&transaction) {
-        return Err("系统 DNS 文件在接管后被外部修改，拒绝静默覆盖，请先人工检查".to_string());
-    }
     ensure_port_53_released_for_resolved()?;
 
     begin_restore(&mut transaction, preserve_desired);
     write_state(data_dir, &transaction)?;
-    restore_files(&transaction)?;
-    finish_restore(&mut transaction);
-    write_state(data_dir, &transaction)?;
-
-    if let Err(error) = reload_and_verify_resolver() {
-        transaction.last_error = Some(format!("原系统 DNS 文件已恢复，但{error}"));
-        write_state(data_dir, &transaction)?;
-    }
+    let result = restore_files_and_resolver(&mut transaction);
+    persist_restore_result(data_dir, &mut transaction, result)?;
     system_dns_status_unlocked(data_dir)
 }
 
@@ -379,20 +378,6 @@ pub(crate) fn reconcile_desired_on_start(
     })
 }
 
-pub(crate) fn ensure_system_dns_not_managed(
-    _guard: &SystemDnsGuard,
-    data_dir: &Path,
-) -> Result<(), String> {
-    let Some(state) = read_state(data_dir)? else {
-        return Ok(());
-    };
-    if state.desired || state.effective || state.pending {
-        Err("系统 DNS 正由 DnsBlackhole 管理，请先执行 system-dns restore".to_string())
-    } else {
-        Ok(())
-    }
-}
-
 pub(crate) fn validate_managed_config(
     _guard: &SystemDnsGuard,
     data_dir: &Path,
@@ -416,10 +401,24 @@ pub(crate) fn validate_managed_config(
         .map_err(|error| format!("系统 DNS 正由 DnsBlackhole 管理，请先恢复原 DNS。{error}"))
 }
 
-fn rollback(state: &Arc<AppState>, transaction: &SystemDnsState) -> Result<(), String> {
-    let _ = stop_dns_blocking(Arc::clone(state));
-    restore_files(transaction)?;
-    reload_and_verify_resolver()
+fn restorable_state(
+    data_dir: &Path,
+    preserve_desired: bool,
+) -> Result<Option<SystemDnsState>, String> {
+    let Some(mut transaction) = read_state(data_dir)? else {
+        return Ok(None);
+    };
+    if !transaction.effective && !transaction.pending {
+        if transaction.desired && !preserve_desired {
+            transaction.desired = false;
+            write_state(data_dir, &transaction)?;
+        }
+        return Ok(None);
+    }
+    if !transition_files_are_owned(&transaction) {
+        return Err("系统 DNS 文件在接管后被外部修改，拒绝静默覆盖，请先人工检查".into());
+    }
+    Ok(Some(transaction))
 }
 
 /// 恢复事务开始：先落盘 `pending`，保证中途崩溃后仍能被识别为未完成事务。
@@ -430,28 +429,49 @@ fn begin_restore(transaction: &mut SystemDnsState, preserve_desired: bool) {
     }
 }
 
-fn finish_restore(transaction: &mut SystemDnsState) {
-    transaction.effective = false;
-    transaction.pending = false;
-    transaction.last_error = None;
+fn finish_restore(
+    transaction: &mut SystemDnsState,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    transaction.pending = result.is_err();
+    transaction.last_error = result.as_ref().err().cloned();
+    if result.is_ok() {
+        transaction.effective = false;
+        transaction.original_runtime = None;
+    }
+    result
 }
 
-/// 接管回滚、在线恢复和离线恢复共用同一套文件恢复顺序，避免三处各写一遍。
-/// 这一步是安全底线：只要它成功，系统文件就不再指向 DnsBlackhole，失败必须向上传播。
-fn restore_files(transaction: &SystemDnsState) -> Result<(), String> {
+fn persist_restore_result(
+    data_dir: &Path,
+    transaction: &mut SystemDnsState,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    let result = finish_restore(transaction, result);
+    write_state(data_dir, transaction).map_err(|error| match &result {
+        Err(reason) => format!("{reason}；记录恢复状态失败：{error}"),
+        Ok(()) => error,
+    })?;
+    result
+}
+
+fn restore_files_and_resolver(transaction: &mut SystemDnsState) -> Result<(), String> {
+    if !transition_files_are_owned(transaction) {
+        return Err("系统 DNS 文件已被外部修改，已保留现场".into());
+    }
     restore_snapshot(Path::new(RESOLVED_DROP_IN), &transaction.original_drop_in)?;
     restore_snapshot(Path::new(RESOLV_CONF), &transaction.original_resolv_conf)?;
-    Ok(())
+    verify_restored_resolver(transaction, || {
+        restart_resolved().and_then(|()| verify_system_resolver())
+    })
 }
 
-/// 让 resolved 重新读取恢复后的配置并确认解析可用。
-///
-/// 恢复路径把它降级成告警：系统关机时 systemd 正在拆各种单元，重启 resolved 和解析验证
-/// 本来就可能失败。若因此让状态文件继续声称 `effective`，下次启动就会把"文件其实已经还原"
-/// 误判成冲突或未完成事务，反而永久挡住自动重新接管。接管回滚仍按失败处理。
-fn reload_and_verify_resolver() -> Result<(), String> {
-    restart_resolved()?;
-    verify_system_resolver()
+fn verify_restored_resolver(
+    transaction: &mut SystemDnsState,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    transaction.effective = false;
+    verify().map_err(|error| format!("原系统 DNS 文件已恢复，但解析验证未通过：{error}"))
 }
 
 /// 离线恢复前的保护：53 端口还被别人占着时，恢复后的 resolved stub 就绑不上。
@@ -466,6 +486,10 @@ fn ensure_port_53_released_for_resolved() -> Result<(), String> {
         "53 端口仍被占用，离线恢复后 systemd-resolved 无法重新监听 stub。\
 若占用者是 DnsBlackhole，请先执行 systemctl stop dnsblackhole：\n{output}"
     ))
+}
+
+pub(crate) fn supports_takeover() -> bool {
+    !is_confirmed_container() && inspect_environment().is_ok()
 }
 
 fn inspect_environment() -> Result<(), String> {
@@ -756,8 +780,7 @@ fn managed_files_match(state: &SystemDnsState) -> bool {
 
 fn transition_files_are_owned(state: &SystemDnsState) -> bool {
     let drop_in_safe = fs::read(RESOLVED_DROP_IN)
-        .map(|content| sha256_hex(&content) == state.managed_drop_in_sha256)
-        .unwrap_or(matches!(&state.original_drop_in, FileSnapshot::Missing))
+        .is_ok_and(|content| sha256_hex(&content) == state.managed_drop_in_sha256)
         || snapshot_matches_current(Path::new(RESOLVED_DROP_IN), &state.original_drop_in);
     let resolv_safe = current_symlink_target(Path::new(RESOLV_CONF))
         .is_some_and(|target| target == state.managed_resolv_conf_target)
@@ -1053,6 +1076,7 @@ mod tests {
             original_drop_in: FileSnapshot::Missing,
             managed_drop_in_sha256: sha256_hex(MANAGED_DROP_IN.as_bytes()),
             managed_resolv_conf_target: RESOLVED_RESOLV_CONF.to_string(),
+            original_runtime: None,
             last_error: None,
         }
     }
@@ -1096,7 +1120,7 @@ mod tests {
         begin_restore(&mut upgrade, true);
         assert!(upgrade.pending, "恢复开始必须先落盘 pending");
         assert!(upgrade.desired, "升级停止必须保留接管意图");
-        finish_restore(&mut upgrade);
+        finish_restore(&mut upgrade, Ok(())).unwrap();
         assert!(!upgrade.pending);
         assert!(!upgrade.effective);
         assert!(upgrade.desired);
@@ -1104,10 +1128,28 @@ mod tests {
         let mut uninstall = managed_state();
         begin_restore(&mut uninstall, false);
         assert!(!uninstall.desired, "卸载与人工恢复必须清除接管意图");
-        finish_restore(&mut uninstall);
+        finish_restore(&mut uninstall, Ok(())).unwrap();
         assert!(!uninstall.pending);
         assert!(!uninstall.effective);
         assert!(!uninstall.desired);
+    }
+
+    #[test]
+    fn restored_files_with_unverified_resolver_remain_pending_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut transaction = managed_state();
+        begin_restore(&mut transaction, false);
+        let verification = verify_restored_resolver(&mut transaction, || Err("重载失败".into()));
+        let message =
+            persist_restore_result(dir.path(), &mut transaction, verification).unwrap_err();
+        let mut saved = read_state(dir.path()).unwrap().unwrap();
+        assert!(saved.pending && !saved.effective && !saved.desired);
+        assert!(message.contains("文件已恢复，但解析验证未通过"));
+        assert!(message.contains("重载失败"));
+        assert_eq!(saved.last_error.as_deref(), Some(message.as_str()));
+        let verification = verify_restored_resolver(&mut saved, || Ok(()));
+        persist_restore_result(dir.path(), &mut saved, verification).unwrap();
+        assert!(!saved.pending && saved.last_error.is_none());
     }
 
     #[test]

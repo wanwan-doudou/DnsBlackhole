@@ -41,6 +41,7 @@ describe("validateConfigDraft", () => {
       "listen_ipv6_host",
       "dns_cache_min_ttl",
     ]);
+    expect(issues.find((issue) => issue.fieldId === "dns_cache_min_ttl")?.view).toBe("dns");
   });
 
   it("识别监控端口与 DNS 端口冲突", () => {
@@ -61,7 +62,7 @@ describe("mapBackendConfigError", () => {
   it("把后端策略错误映射到高级策略编辑器", () => {
     expect(mapBackendConfigError("客户端过滤策略第 2 行引用错误")).toEqual({
       fieldId: "client_filtering_rules",
-      view: "security",
+      view: "clients",
     });
   });
 

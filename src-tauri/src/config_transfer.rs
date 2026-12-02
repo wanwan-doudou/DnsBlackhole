@@ -9,7 +9,9 @@ use serde::Serialize;
 #[cfg(any(feature = "desktop", feature = "web-admin"))]
 use serde_json::{Value, json};
 
-use crate::config::{AppConfig, CURRENT_CONFIG_SCHEMA_VERSION, migrate_legacy_defaults};
+#[cfg(test)]
+use crate::config::CURRENT_CONFIG_SCHEMA_VERSION;
+use crate::config::{AppConfig, migrate_config};
 #[cfg(any(feature = "desktop", feature = "web-admin"))]
 use crate::dns::RuntimeStatus;
 
@@ -51,15 +53,9 @@ pub(crate) fn read_imported_config_file(path: &Path) -> Result<AppConfig, String
 }
 
 pub(crate) fn parse_imported_config(content: &str) -> Result<AppConfig, String> {
-    let mut config: AppConfig =
-        serde_json::from_str(content).map_err(|error| format!("配置 JSON 格式无效：{error}"))?;
-    if config.schema_version > CURRENT_CONFIG_SCHEMA_VERSION {
-        return Err(format!(
-            "配置版本 {} 高于当前支持的版本 {}，请先升级 DnsBlackhole",
-            config.schema_version, CURRENT_CONFIG_SCHEMA_VERSION
-        ));
-    }
-    migrate_legacy_defaults(&mut config);
+    let mut config: AppConfig = crate::config::decode_config(content)
+        .map_err(|error| format!("配置 JSON 无法导入：{error}"))?;
+    migrate_config(&mut config, None)?;
     config.validate()?;
     Ok(config)
 }
@@ -121,6 +117,7 @@ fn redact_config(config: &mut AppConfig) {
     redact_lines(&mut config.client_upstream_rules);
     redact_lines(&mut config.client_filtering_rules);
     redact_lines(&mut config.client_policy_groups);
+    redact_lines(&mut config.family_blocked_services);
     redact_lines(&mut config.allowed_clients);
     redact_lines(&mut config.blocked_clients);
     redact_lines(&mut config.rebinding_allowed_domains);
@@ -138,6 +135,8 @@ fn redact_config(config: &mut AppConfig) {
     config.filter_proxy_url = redact_value(&config.filter_proxy_url);
     config.filter_system_proxy_url = redact_value(&config.filter_system_proxy_url);
     for filter in &mut config.filters {
+        filter.name = "<已隐藏>".into();
+        filter.id = "<已隐藏>".into();
         filter.url = "<已隐藏>".to_string();
         if filter.last_error.is_some() {
             filter.last_error = Some("<已隐藏错误详情>".to_string());
@@ -146,29 +145,141 @@ fn redact_config(config: &mut AppConfig) {
 }
 
 #[cfg(any(feature = "desktop", feature = "web-admin"))]
-fn sanitize_status(mut status: RuntimeStatus) -> RuntimeStatus {
-    status.listen_addr = "<已隐藏>".to_string();
-    status.upstream_dns = "<已隐藏>".to_string();
-    status.error = status.error.map(|_| "<已隐藏错误详情>".to_string());
-    status.stats.last_query = status.stats.last_query.map(|_| "<已隐藏>".to_string());
-    status.stats.last_blocked = status.stats.last_blocked.map(|_| "<已隐藏>".to_string());
-    status.stats.last_error = status
-        .stats
-        .last_error
-        .map(|_| "<已隐藏错误详情>".to_string());
-    status.stats.query_domains.clear();
-    status.stats.blocked_domains.clear();
-    status.stats.client_requests.clear();
-    status.stats.client_blocked.clear();
-    status.stats.blocklist_hits.clear();
-    status.stats.security_events.clear();
-    for upstream in &mut status.stats.upstream_requests {
-        upstream.upstream = "<已隐藏>".to_string();
+fn sanitize_status(status: RuntimeStatus) -> Value {
+    let stats = status.stats;
+    let totals = stats.traffic_totals;
+    let traffic: Vec<_> = stats
+        .traffic
+        .iter()
+        .map(|b| {
+            json!({
+                "minute": b.minute, "queries": b.queries, "blocked": b.blocked, "bytes": b.bytes
+            })
+        })
+        .collect();
+    // 诊断文件只导出明确列出的计数器，新增运行状态字段默认不公开。
+    let mut counters = serde_json::Map::new();
+    for (name, value) in [
+        ("queries", stats.queries),
+        ("blocked", stats.blocked),
+        ("forwarded", stats.forwarded),
+        ("failed", stats.failed),
+        ("access_denied_total", stats.access_denied_total),
+        ("rate_limited_total", stats.rate_limited_total),
+        ("refused_any_total", stats.refused_any_total),
+        ("rebinding_blocked_total", stats.rebinding_blocked_total),
+        (
+            "cname_cloaking_blocked_total",
+            stats.cname_cloaking_blocked_total,
+        ),
+        ("dropped_udp_total", stats.dropped_udp_total),
+        ("invalid_query_total", stats.invalid_query_total),
+        (
+            "worker_queue_dropped_total",
+            stats.worker_queue_dropped_total,
+        ),
+        (
+            "persistence_queue_dropped_total",
+            stats.persistence_queue_dropped_total,
+        ),
+        (
+            "upstream_task_queue_rejected_total",
+            stats.upstream_task_queue_rejected_total,
+        ),
+        (
+            "tcp_connection_rejected_total",
+            stats.tcp_connection_rejected_total,
+        ),
+        ("cache_hits", stats.cache_hits),
+        ("cache_misses", stats.cache_misses),
+        ("cache_stale_hits", stats.cache_stale_hits),
+        ("cache_refresh_started", stats.cache_refresh_started),
+        ("cache_refresh_completed", stats.cache_refresh_completed),
+        ("cache_refresh_failed", stats.cache_refresh_failed),
+        ("cache_prefetch_started", stats.cache_prefetch_started),
+        ("cache_prefetch_completed", stats.cache_prefetch_completed),
+        ("cache_prefetch_failed", stats.cache_prefetch_failed),
+        ("cache_insertions", stats.cache_insertions),
+        ("cache_evictions", stats.cache_evictions),
+        ("cache_entries", stats.cache_entries),
+        ("cache_bytes", stats.cache_bytes),
+    ] {
+        counters.insert(name.into(), Value::from(value));
     }
-    for upstream in &mut status.stats.upstream_avg_latency {
-        upstream.upstream = "<已隐藏>".to_string();
+    counters.insert("started_at".into(), json!(stats.started_at));
+    counters.insert(
+        "dashboard_started_at".into(),
+        json!(stats.dashboard_started_at),
+    );
+    counters.insert("dashboard_ended_at".into(), json!(stats.dashboard_ended_at));
+    counters.insert("traffic".into(), Value::Array(traffic));
+    for name in [
+        "query_domains",
+        "blocked_domains",
+        "client_requests",
+        "client_blocked",
+        "blocklist_hits",
+        "domain_traffic",
+        "client_traffic",
+    ] {
+        counters.insert(name.into(), json!({}));
     }
-    status
+    counters.insert("security_events".into(), json!([]));
+    for (name, value) in [
+        ("last_query", stats.last_query),
+        ("last_blocked", stats.last_blocked),
+        ("last_error", stats.last_error),
+    ] {
+        counters.insert(name.into(), json!(value.map(|_| "<已隐藏>")));
+    }
+    counters.insert(
+        "upstream_requests".into(),
+        Value::Array(
+            stats
+                .upstream_requests
+                .into_iter()
+                .map(|entry| json!({"upstream":"<已隐藏>", "requests":entry.requests}))
+                .collect(),
+        ),
+    );
+    counters.insert(
+        "upstream_avg_latency".into(),
+        Value::Array(
+            stats
+                .upstream_avg_latency
+                .into_iter()
+                .map(|entry| json!({"upstream":"<已隐藏>", "avg_ms":entry.avg_ms}))
+                .collect(),
+        ),
+    );
+    counters.insert(
+        "traffic_totals".into(),
+        json!({
+                "client_bytes_in": totals.client_bytes_in,
+                "client_bytes_out": totals.client_bytes_out,
+                "upstream_bytes_out": totals.upstream_bytes_out,
+                "upstream_bytes_in": totals.upstream_bytes_in,
+                "cache_saved_bytes": totals.cache_saved_bytes,
+        }),
+    );
+    json!({
+        "running": status.running,
+        "listen_addr": "<已隐藏>",
+        "upstream_dns": "<已隐藏>",
+        "protection_paused": status.protection_paused,
+        "protection_paused_until": status.protection_paused_until,
+        "error": status.error.as_ref().map(|_| "<已隐藏错误详情>"),
+        "summary": {
+            "block_rules": status.summary.block_rules,
+            "allow_rules": status.summary.allow_rules,
+            "ignored_rules": status.summary.ignored_rules,
+            "ignored_comment_rules": status.summary.ignored_comment_rules,
+            "ignored_regex_rules": status.summary.ignored_regex_rules,
+            "ignored_unsupported_rules": status.summary.ignored_unsupported_rules,
+            "ignored_invalid_rules": status.summary.ignored_invalid_rules,
+        },
+        "stats": counters,
+    })
 }
 
 #[cfg(any(feature = "desktop", feature = "web-admin", test))]
@@ -238,6 +349,122 @@ mod tests {
         assert!(!json.contains("private.example"));
         assert!(!json.contains("user:pass"));
         assert!(json.contains("已隐藏"));
+    }
+
+    #[cfg(any(feature = "desktop", feature = "web-admin"))]
+    #[test]
+    fn full_diagnostic_json_contains_no_private_keys_or_values() {
+        use crate::dns::{
+            self, DnsStats, DnsTransport, SecurityEvent, SecurityEventType, UpstreamLatencyStat,
+            UpstreamRequestStat,
+        };
+        let domain = "canary-private.example";
+        let v4 = "192.0.2.173";
+        let v6 = "2001:db8::cafe:17";
+        let proxy = "https://canary-user:canary-password@canary-proxy.example";
+        let token = "canary-monitor-token";
+        let mut config = AppConfig {
+            listen_host: v4.into(),
+            listen_ipv6_host: v6.into(),
+            upstream_dns: format!("https://{domain}/dns-query"),
+            bootstrap_dns: v4.into(),
+            allowed_clients: v6.into(),
+            dns_rewrites: format!("{domain} {v4}"),
+            family_blocked_services: domain.into(),
+            client_names: format!("{v6} {domain}"),
+            filter_proxy_url: proxy.into(),
+            filter_system_proxy_url: proxy.into(),
+            monitoring_api_token: token.into(),
+            ..Default::default()
+        };
+        config.filters[0].id = domain.into();
+        config.filters[0].name = domain.into();
+        config.filters[0].url = format!("https://{domain}/{token}");
+        config.filters[0].last_error = Some(proxy.into());
+        let stats = DnsStats {
+            queries: 123,
+            last_query: Some(domain.into()),
+            last_blocked: Some(domain.into()),
+            last_error: Some(proxy.into()),
+            domain_traffic: [(domain.into(), 31)].into(),
+            client_traffic: [(v6.into(), 12)].into(),
+            query_domains: [(domain.into(), 1)].into(),
+            blocked_domains: [(domain.into(), 1)].into(),
+            client_requests: [(v4.into(), 1)].into(),
+            client_blocked: [(v6.into(), 1)].into(),
+            blocklist_hits: [(domain.into(), 1)].into(),
+            upstream_requests: vec![UpstreamRequestStat {
+                upstream: proxy.into(),
+                requests: 1,
+            }],
+            upstream_avg_latency: vec![UpstreamLatencyStat {
+                upstream: v4.into(),
+                avg_ms: 3,
+            }],
+            security_events: [SecurityEvent {
+                event_type: SecurityEventType::AccessDenied,
+                protocol: DnsTransport::Udp,
+                client_ip: v6.into(),
+                reason: domain.into(),
+                first_seen_at: 1,
+                last_seen_at: 1,
+                count: 1,
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let status = dns::empty_status(
+            &config,
+            true,
+            None,
+            Default::default(),
+            stats,
+            Some(domain.into()),
+        );
+        let json = diagnostic_report(config, Some(status));
+        assert_eq!(json["runtime"]["stats"]["queries"], 123);
+        fn assert_clean(value: &Value, markers: &[&str]) {
+            let check = |s: &str| {
+                for marker in markers {
+                    assert!(!s.contains(marker), "{marker}");
+                }
+            };
+            match value {
+                Value::Object(fields) => {
+                    for (key, v) in fields {
+                        check(key);
+                        assert_clean(v, markers);
+                    }
+                }
+                Value::Array(items) => {
+                    for v in items {
+                        assert_clean(v, markers);
+                    }
+                }
+                Value::String(s) => check(s),
+                _ => {}
+            }
+        }
+        let markers = [
+            domain,
+            v4,
+            v6,
+            "canary-user",
+            "canary-password",
+            "canary-proxy.example",
+            token,
+        ];
+        assert_clean(&json, &markers);
+        let serialized = serde_json::to_string(&json).unwrap();
+        assert!(markers.iter().all(|m| !serialized.contains(m)));
+        for field in ["domain_traffic", "client_traffic"] {
+            assert!(
+                json["runtime"]["stats"][field]
+                    .as_object()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

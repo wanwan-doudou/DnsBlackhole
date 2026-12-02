@@ -497,6 +497,18 @@ impl CompiledRules {
         }
     }
 
+    pub(super) fn allowing_rule(&self, domain: &str, qtype: u16) -> Option<String> {
+        let find = |layers: &[&CompiledRules]| {
+            find_layered_match(layers, domain, qtype, true, true)
+                .or_else(|| find_layered_match(layers, domain, qtype, false, true))
+                .map(|r| r.raw)
+        };
+        if let Some(base) = self.base.as_deref() {
+            find(&[base, self])
+        } else {
+            find(&[self])
+        }
+    }
     fn source_name(&self, source_id: u16) -> String {
         self.sources
             .get(usize::from(source_id))

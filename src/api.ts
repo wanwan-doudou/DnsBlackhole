@@ -1,30 +1,31 @@
 import { invoke } from "@tauri-apps/api/core";
-
 import type {
   AppConfig,
+  ClientInsightsResponse,
   DnsDiagnosticReport,
-  RuleAnalysis,
+  EnhancedDnsDiagnosticReport,
   FilterCacheClearResult,
   FilterUpdateProgress,
   FilterUpdateResult,
   LinuxSystemDnsStatus,
   MacosServiceStatus,
-  QueryLogQuery,
+  MacosSystemDnsStatus,
+  PlatformInfo,
+  PresetCatalog,
+  ProtectionHealth,
   QueryLogPage,
+  QueryLogQuery,
   QueryLogRuleAction,
   QueryLogRuleActionResult,
+  RuleAnalysis,
   RuntimeStatus,
   StorageInfo,
   StorageTargetInfo,
+  WebAuthState,
   WindowsServiceStatus,
   WindowsSystemDnsFallbackSelection,
   WindowsSystemDnsStatus,
-  WebAuthState,
 } from "./types";
-
-export function analyzeCustomRules(rules: string): Promise<RuleAnalysis> {
-  return timedInvoke<RuleAnalysis>("analyze_custom_rules", { rules });
-}
 
 export type QueryLogRequest = QueryLogQuery & {
   page: number;
@@ -32,20 +33,38 @@ export type QueryLogRequest = QueryLogQuery & {
   cursor: string | null;
 };
 
+export type DiagnoseDnsRequest = {
+  domain: string;
+  queryType: string;
+  clientIp?: string | null;
+  mode?: "preview" | "resolve";
+  probeAllUpstreams?: boolean;
+};
+
 type WebRoute = {
   method: "GET" | "POST" | "PUT" | "DELETE";
   path: string;
   body?: (args: Record<string, unknown>) => unknown;
   contentType?: "application/json" | "text/plain";
+  timeoutMs?: number;
 };
 
-const WEB_ROUTES: Record<string, WebRoute> = {
+const DEFAULT_WEB_READ_TIMEOUT_MS = 15_000;
+const DEFAULT_WEB_WRITE_TIMEOUT_MS = 30_000;
+const FILTER_UPDATE_TIMEOUT_MS = 180_000;
+
+export const WEB_ROUTES: Record<string, WebRoute> = {
   get_web_version: { method: "GET", path: "/api/v1/admin/version" },
   get_web_auth_state: { method: "GET", path: "/api/v1/admin/auth/state" },
   web_auth_setup: { method: "POST", path: "/api/v1/admin/auth/setup" },
   web_auth_login: { method: "POST", path: "/api/v1/admin/auth/login" },
   web_auth_logout: { method: "POST", path: "/api/v1/admin/auth/logout" },
   web_auth_change_password: { method: "POST", path: "/api/v1/admin/auth/password" },
+  get_platform_info: { method: "GET", path: "/api/v1/admin/platform" },
+  get_protection_health: { method: "GET", path: "/api/v1/admin/health/protection" },
+  get_preset_catalog: { method: "GET", path: "/api/v1/admin/presets" },
+  get_client_insights: { method: "POST", path: "/api/v1/admin/clients/insights" },
+  diagnose_dns: { method: "POST", path: "/api/v1/admin/diagnostics/trace" },
   analyze_custom_rules: { method: "POST", path: "/api/v1/admin/rules/analyze" },
   get_config: { method: "GET", path: "/api/v1/admin/config" },
   save_config: {
@@ -71,6 +90,7 @@ const WEB_ROUTES: Record<string, WebRoute> = {
     method: "POST",
     path: "/api/v1/admin/filters/update",
     body: (args) => ({ config: args.config, filter_ids: args.filterIds ?? null }),
+    timeoutMs: FILTER_UPDATE_TIMEOUT_MS,
   },
   get_filter_update_progress: { method: "GET", path: "/api/v1/admin/filters/progress" },
   cancel_filter_update: { method: "POST", path: "/api/v1/admin/filters/cancel" },
@@ -86,11 +106,27 @@ const WEB_ROUTES: Record<string, WebRoute> = {
   restore_linux_system_dns: { method: "POST", path: "/api/v1/admin/system-dns/restore" },
 };
 
-export function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+export function isPreviewMode(): boolean {
+  if (!import.meta.env.DEV || typeof window === "undefined") {
+    return false;
+  }
+  return new URLSearchParams(window.location.search).has("preview");
 }
 
-/** Web 管理接口拒绝时的原因码，与后端 `AuthFailure::code` 一一对应。 */
+export function isTauriRuntime(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  if ("__TAURI_INTERNALS__" in window) {
+    return true;
+  }
+  if (isPreviewMode()) {
+    const mode = new URLSearchParams(window.location.search).get("preview");
+    return mode !== "web";
+  }
+  return false;
+}
+
 export type WebAuthRejection = "setup_required" | "unauthenticated" | "already_configured";
 
 export class WebAuthError extends Error {
@@ -104,40 +140,45 @@ export class WebAuthError extends Error {
 }
 
 type UnauthorizedHandler = (error: WebAuthError) => void;
-
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 
-/**
- * 注册会话失效时的回调。
- *
- * 401/403 可能出现在任何一次后台请求上（会话过期、被 CLI 重置密码），
- * 所以统一在 fetch 出口处理，而不是让每个调用点各写一遍。
- */
 export function setWebAuthRejectionHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
 }
 
-function timedInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  const started = performance.now();
-  const request = isTauriRuntime()
+type InvokeOptions = {
+  signal?: AbortSignal;
+  background?: boolean;
+};
+
+async function timedInvoke<T>(
+  command: string,
+  args?: Record<string, unknown>,
+  options?: AbortSignal | InvokeOptions,
+): Promise<T> {
+  const normalized: InvokeOptions =
+    options instanceof AbortSignal ? { signal: options } : (options ?? {});
+
+  // 仅开发模式且显式携带 ?preview= 参数时动态加载演示桥，确保生产构建彻底剔除 demo-bridge。
+  if (import.meta.env.DEV && isPreviewMode()) {
+    const { tryDemoInvoke } = await import("./demo-bridge");
+    const demoResult = tryDemoInvoke<T>(command, args ?? {});
+    if (demoResult !== null) {
+      return demoResult;
+    }
+  }
+  const hasRealTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return hasRealTauri
     ? invoke<T>(command, args)
-    : webInvoke<T>(command, args ?? {});
-  return request.then(
-    (result) => {
-      console.info(`[加载耗时][前端 IPC] ${command}：${(performance.now() - started).toFixed(1)} ms`);
-      return result;
-    },
-    (error: unknown) => {
-      console.error(
-        `[加载耗时][前端 IPC] ${command} 失败：${(performance.now() - started).toFixed(1)} ms`,
-        error,
-      );
-      throw error;
-    },
-  );
+    : webInvoke<T>(command, args ?? {}, normalized);
 }
 
-async function webInvoke<T>(command: string, args: Record<string, unknown>): Promise<T> {
+async function webInvoke<T>(
+  command: string,
+  args: Record<string, unknown>,
+  options: InvokeOptions = {},
+): Promise<T> {
+  const { signal: externalSignal, background = false } = options;
   if (["record_frontend_timing", "set_tray_locale", "set_tray_runtime_status"].includes(command)) {
     return undefined as T;
   }
@@ -149,6 +190,10 @@ async function webInvoke<T>(command: string, args: Record<string, unknown>): Pro
     throw new Error(`Web 管理后台不支持桌面专属操作：${command}`);
   }
   const headers = new Headers({ Accept: "application/json" });
+  if (background) {
+    // 告知 Web 服务端本次为定时后台刷新：仍须严格鉴权，但不得续期用户空闲超时。
+    headers.set("X-DnsBlackhole-Background", "1");
+  }
   const mutation = route.method !== "GET";
   if (mutation) {
     headers.set("Content-Type", route.contentType ?? "application/json");
@@ -159,25 +204,45 @@ async function webInvoke<T>(command: string, args: Record<string, unknown>): Pro
       ? String(requestBody ?? "")
       : JSON.stringify(requestBody)
     : undefined;
-  const response = await fetch(route.path, {
-    method: route.method,
-    headers,
-    body,
-  });
-  const payload = await readWebResponse(response);
-  if (!response.ok) {
-    const rejection = webAuthRejection(payload, response.status);
-    if (rejection) {
-      const error = new WebAuthError(rejection, webErrorMessage(payload, response.status));
-      // 认证端点自己处理这些状态，不该把它们当成“会话失效”再弹一次登录。
-      if (!AUTH_ENDPOINT_COMMANDS.has(command)) {
-        unauthorizedHandler?.(error);
+
+  const controller = new AbortController();
+  const timeoutMs = route.timeoutMs ?? (mutation ? DEFAULT_WEB_WRITE_TIMEOUT_MS : DEFAULT_WEB_READ_TIMEOUT_MS);
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  try {
+    const response = await fetch(route.path, {
+      method: route.method,
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    const payload = await readWebResponse(response);
+    if (!response.ok) {
+      const rejection = webAuthRejection(payload, response.status);
+      if (rejection) {
+        const error = new WebAuthError(rejection, webErrorMessage(payload, response.status));
+        if (!AUTH_ENDPOINT_COMMANDS.has(command)) {
+          unauthorizedHandler?.(error);
+        }
+        throw error;
       }
-      throw error;
+      throw new Error(webErrorMessage(payload, response.status));
     }
-    throw new Error(webErrorMessage(payload, response.status));
+    return payload as T;
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      if (externalSignal?.aborted) {
+        throw error;
+      }
+      throw new Error("请求超时，请检查服务状态后重试");
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
-  return payload as T;
 }
 
 const AUTH_ENDPOINT_COMMANDS = new Set([
@@ -195,14 +260,8 @@ function webAuthRejection(payload: unknown, status: number): WebAuthRejection | 
     payload && typeof payload === "object" && "code" in payload
       ? String((payload as { code: unknown }).code)
       : "";
-  if (code === "setup_required") {
-    return "setup_required";
-  }
-  if (code === "unauthenticated") {
-    return "unauthenticated";
-  }
-  if (code === "already_configured") {
-    return "already_configured";
+  if (code === "setup_required" || code === "unauthenticated" || code === "already_configured") {
+    return code;
   }
   return null;
 }
@@ -223,33 +282,60 @@ function webErrorMessage(payload: unknown, status: number): string {
 }
 
 export function getWebVersion(): Promise<string> {
-  if (isTauriRuntime()) {
-    throw new Error("桌面运行时不使用 Web 版本接口");
-  }
-  return webInvoke<string>("get_web_version", {});
+  return timedInvoke<string>("get_web_version", {});
 }
 
 export function getWebAuthState(): Promise<WebAuthState> {
-  return webInvoke<WebAuthState>("get_web_auth_state", {});
+  return timedInvoke<WebAuthState>("get_web_auth_state", {});
 }
 
 export function setupWebAdminPassword(password: string): Promise<void> {
-  return webInvoke<void>("web_auth_setup", { password });
+  return timedInvoke<void>("web_auth_setup", { password });
 }
 
 export function loginWebAdmin(password: string): Promise<void> {
-  return webInvoke<void>("web_auth_login", { password });
+  return timedInvoke<void>("web_auth_login", { password });
 }
 
 export function logoutWebAdmin(): Promise<void> {
-  return webInvoke<void>("web_auth_logout", {});
+  return timedInvoke<void>("web_auth_logout", {});
 }
 
-export function changeWebAdminPassword(
-  currentPassword: string,
-  newPassword: string,
-): Promise<void> {
-  return webInvoke<void>("web_auth_change_password", { currentPassword, newPassword });
+export function changeWebAdminPassword(currentPassword: string, newPassword: string): Promise<void> {
+  return timedInvoke<void>("web_auth_change_password", { currentPassword, newPassword });
+}
+
+export function getPlatformInfo(background = false): Promise<PlatformInfo> {
+  return timedInvoke<PlatformInfo>("get_platform_info", undefined, { background });
+}
+
+export function getProtectionHealth(background = false): Promise<ProtectionHealth> {
+  return timedInvoke<ProtectionHealth>("get_protection_health", undefined, { background });
+}
+
+export function getPresetCatalog(): Promise<PresetCatalog> {
+  return timedInvoke<PresetCatalog>("get_preset_catalog");
+}
+
+export function getClientInsights(hours?: number | null, limit = 200): Promise<ClientInsightsResponse> {
+  return timedInvoke<ClientInsightsResponse>("get_client_insights", {
+    hours: hours ?? null,
+    limit,
+  });
+}
+
+export function diagnoseDns(request: DiagnoseDnsRequest): Promise<EnhancedDnsDiagnosticReport> {
+  return timedInvoke<EnhancedDnsDiagnosticReport>("diagnose_dns", {
+    domain: request.domain,
+    queryType: request.queryType,
+    clientIp: request.clientIp || null,
+    mode: request.mode ?? "resolve",
+    probeAllUpstreams: request.probeAllUpstreams ?? false,
+  });
+}
+
+export function analyzeCustomRules(rules: string): Promise<RuleAnalysis> {
+  return timedInvoke<RuleAnalysis>("analyze_custom_rules", { rules });
 }
 
 export function getConfig(): Promise<AppConfig> {
@@ -264,16 +350,25 @@ export function getStatus(
   force: boolean,
   includeLogStats = true,
   statisticsHours?: number,
+  background = false,
 ): Promise<RuntimeStatus> {
-  return timedInvoke<RuntimeStatus>("get_status", {
-    force,
-    includeLogStats,
-    statisticsHours: statisticsHours ?? null,
-  });
+  return timedInvoke<RuntimeStatus>(
+    "get_status",
+    {
+      force,
+      includeLogStats,
+      statisticsHours: statisticsHours ?? null,
+    },
+    { background },
+  );
 }
 
-export function getQueryLogs(request: QueryLogRequest): Promise<QueryLogPage> {
-  return timedInvoke<QueryLogPage>("get_query_logs", request);
+export function getQueryLogs(
+  request: QueryLogRequest,
+  signal?: AbortSignal,
+  background = false,
+): Promise<QueryLogPage> {
+  return timedInvoke<QueryLogPage>("get_query_logs", request, { signal, background });
 }
 
 export function clearQueryLogs(): Promise<RuntimeStatus> {
@@ -285,11 +380,7 @@ export function applyQueryLogRule(
   action: QueryLogRuleAction,
   target?: string,
 ): Promise<QueryLogRuleActionResult> {
-  return timedInvoke<QueryLogRuleActionResult>("apply_query_log_rule", {
-    domain,
-    action,
-    target,
-  });
+  return timedInvoke<QueryLogRuleActionResult>("apply_query_log_rule", { domain, action, target });
 }
 
 export function runDnsDiagnostic(
@@ -347,16 +438,12 @@ export function clearSecurityEvents(): Promise<RuntimeStatus> {
   return timedInvoke<RuntimeStatus>("clear_security_events");
 }
 
-/** filterIds 为空表示更新全部启用的清单，传入后只更新列表里选定的那几条。 */
-export function updateFilters(
-  config: AppConfig,
-  filterIds?: string[],
-): Promise<FilterUpdateResult> {
+export function updateFilters(config: AppConfig, filterIds?: string[]): Promise<FilterUpdateResult> {
   return timedInvoke<FilterUpdateResult>("update_filters", { config, filterIds });
 }
 
-export function getFilterUpdateProgress(): Promise<FilterUpdateProgress> {
-  return timedInvoke<FilterUpdateProgress>("get_filter_update_progress");
+export function getFilterUpdateProgress(background = false): Promise<FilterUpdateProgress> {
+  return timedInvoke<FilterUpdateProgress>("get_filter_update_progress", undefined, { background });
 }
 
 export function cancelFilterUpdate(): Promise<FilterUpdateProgress> {
@@ -407,9 +494,7 @@ export function getStorageInfo(): Promise<StorageInfo> {
   return timedInvoke<StorageInfo>("get_storage_info");
 }
 
-export function inspectDataStorageTarget(
-  targetPath: string,
-): Promise<StorageTargetInfo> {
+export function inspectDataStorageTarget(targetPath: string): Promise<StorageTargetInfo> {
   return timedInvoke<StorageTargetInfo>("inspect_data_storage_target", { targetPath });
 }
 
@@ -431,6 +516,28 @@ export function uninstallMacosService(): Promise<MacosServiceStatus> {
 
 export function openMacosServiceSettings(): Promise<void> {
   return timedInvoke<void>("open_macos_service_settings");
+}
+
+export function getMacosSystemDnsStatus(): Promise<MacosSystemDnsStatus> {
+  return timedInvoke<MacosSystemDnsStatus>("get_macos_system_dns_status");
+}
+
+export function takeOverMacosSystemDns(): Promise<MacosSystemDnsStatus> {
+  return timedInvoke<MacosSystemDnsStatus>("take_over_macos_system_dns");
+}
+
+export function restoreMacosSystemDns(): Promise<MacosSystemDnsStatus> {
+  return timedInvoke<MacosSystemDnsStatus>("restore_macos_system_dns");
+}
+
+export function restoreMacosSystemDnsWithFallback(
+  selection: WindowsSystemDnsFallbackSelection,
+): Promise<MacosSystemDnsStatus> {
+  return timedInvoke<MacosSystemDnsStatus>("restore_macos_system_dns_with_fallback", {
+    preset: selection.preset,
+    ipv4Servers: selection.ipv4Servers ?? [],
+    ipv6Servers: selection.ipv6Servers ?? [],
+  });
 }
 
 export function getWindowsServiceStatus(): Promise<WindowsServiceStatus> {
@@ -477,6 +584,18 @@ export function restoreWindowsSystemDnsWithFallback(
   });
 }
 
+export function getLinuxSystemDnsStatus(background = false): Promise<LinuxSystemDnsStatus> {
+  return timedInvoke<LinuxSystemDnsStatus>("get_linux_system_dns_status", undefined, { background });
+}
+
+export function takeOverLinuxSystemDns(): Promise<LinuxSystemDnsStatus> {
+  return timedInvoke<LinuxSystemDnsStatus>("take_over_linux_system_dns");
+}
+
+export function restoreLinuxSystemDns(): Promise<LinuxSystemDnsStatus> {
+  return timedInvoke<LinuxSystemDnsStatus>("restore_linux_system_dns");
+}
+
 export function recordFrontendTiming(
   module: string,
   durationMs: number,
@@ -489,16 +608,4 @@ export function recordFrontendTiming(
     sinceStartMs,
     detail,
   });
-}
-
-export function getLinuxSystemDnsStatus(): Promise<LinuxSystemDnsStatus> {
-  return timedInvoke<LinuxSystemDnsStatus>("get_linux_system_dns_status");
-}
-
-export function takeOverLinuxSystemDns(): Promise<LinuxSystemDnsStatus> {
-  return timedInvoke<LinuxSystemDnsStatus>("take_over_linux_system_dns");
-}
-
-export function restoreLinuxSystemDns(): Promise<LinuxSystemDnsStatus> {
-  return timedInvoke<LinuxSystemDnsStatus>("restore_linux_system_dns");
 }

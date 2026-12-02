@@ -243,7 +243,7 @@ fn local_diagnostic(
     )
 }
 
-fn parse_client_ip(value: Option<&str>) -> Result<Option<IpAddr>, String> {
+pub(super) fn parse_client_ip(value: Option<&str>) -> Result<Option<IpAddr>, String> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
@@ -253,7 +253,10 @@ fn parse_client_ip(value: Option<&str>) -> Result<Option<IpAddr>, String> {
         .map_err(|_| "客户端地址必须是有效的 IPv4 或 IPv6 地址".to_string())
 }
 
-fn test_upstreams(query: &[u8], upstreams: Vec<RuntimeUpstream>) -> Vec<UpstreamDiagnosticResult> {
+pub(super) fn test_upstreams(
+    query: &[u8],
+    upstreams: Vec<RuntimeUpstream>,
+) -> Vec<UpstreamDiagnosticResult> {
     let query = Arc::new(query.to_vec());
     thread_results(upstreams, |upstream| {
         let stats = Arc::new(Mutex::new(DnsStats::default()));
@@ -301,28 +304,42 @@ where
     T: Send,
     F: Fn(RuntimeUpstream) -> T + Sync,
 {
-    std::thread::scope(|scope| {
-        items
-            .into_iter()
-            .map(|item| scope.spawn(|| run(item)))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|worker| worker.join().expect("DNS 诊断线程不应异常退出"))
-            .collect()
-    })
+    // 大批候选上游分组并发，保持返回顺序与配置一致。
+    let mut result = Vec::with_capacity(items.len());
+    for batch in items.chunks(8) {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = batch
+                .iter()
+                .map(|item| scope.spawn(|| run(item.clone())))
+                .collect();
+            result.extend(
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().expect("DNS 诊断线程不应异常退出")),
+            );
+        });
+    }
+    result
 }
 
-fn parse_query_type(value: &str) -> Result<(&'static str, u16), String> {
+pub(super) fn parse_query_type(value: &str) -> Result<(&'static str, u16), String> {
     match value.trim().to_ascii_uppercase().as_str() {
         "A" => Ok(("A", 1)),
         "AAAA" => Ok(("AAAA", 28)),
         "TXT" => Ok(("TXT", 16)),
         "HTTPS" => Ok(("HTTPS", 65)),
-        _ => Err("诊断仅支持 A、AAAA、TXT 或 HTTPS 查询".to_string()),
+        "CNAME" => Ok(("CNAME", 5)),
+        "MX" => Ok(("MX", 15)),
+        "NS" => Ok(("NS", 2)),
+        "PTR" => Ok(("PTR", 12)),
+        "SOA" => Ok(("SOA", 6)),
+        "SRV" => Ok(("SRV", 33)),
+        "SVCB" => Ok(("SVCB", 64)),
+        _ => Err("不支持的 DNS 记录类型".into()),
     }
 }
 
-fn build_query(domain: &str, qtype: u16) -> Result<Vec<u8>, String> {
+pub(super) fn build_query(domain: &str, qtype: u16) -> Result<Vec<u8>, String> {
     let mut query = Vec::with_capacity(domain.len() + 18);
     query.extend_from_slice(
         &DIAGNOSTIC_QUERY_ID

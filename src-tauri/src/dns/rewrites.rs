@@ -45,12 +45,7 @@ impl CompiledRewrites {
 pub(crate) fn compile_rewrites(raw: &str) -> CompiledRewrites {
     let mut rewrites = CompiledRewrites::default();
 
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
-            continue;
-        }
-
+    for trimmed in raw.lines().filter_map(crate::config::dns_rewrite_line) {
         let mut parts = trimmed.split_whitespace();
         let (Some(pattern), Some(ip)) = (parts.next(), parts.next()) else {
             continue;
@@ -159,6 +154,38 @@ fn is_valid_hostname(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotated_rewrites_survive_config_storage_and_resolve() {
+        use crate::{config::AppConfig, database::Database};
+
+        let raw = concat!(
+            "# 家庭网络\n",
+            "nas.home.arpa 192.168.1.10 # 家用 NAS\n",
+            "nas.home.arpa fd00::10# IPv6\n",
+            "*.lab.home.arpa fd00::20 # 测试设备\n",
+        );
+        let config = AppConfig {
+            dns_rewrites: raw.into(),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        let database = Database::open_in_memory().unwrap();
+        database.save_config(&config).unwrap();
+        let loaded = database.load_config().unwrap().unwrap();
+        assert_eq!(loaded.dns_rewrites, raw);
+
+        let rewrites = compile_rewrites(&loaded.dns_rewrites);
+        let nas = rewrites.lookup("nas.home.arpa").unwrap();
+        assert_eq!(nas.ipv4, Some(Ipv4Addr::new(192, 168, 1, 10)));
+        assert_eq!(nas.ipv6, Some("fd00::10".parse().unwrap()));
+        for name in ["lab.home.arpa", "host.lab.home.arpa"] {
+            assert_eq!(
+                rewrites.lookup(name).unwrap().ipv6,
+                Some("fd00::20".parse().unwrap())
+            );
+        }
+    }
 
     #[test]
     fn system_hosts_preserves_wildcard_addresses_and_fills_missing_family() {

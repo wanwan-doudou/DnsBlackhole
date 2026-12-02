@@ -1,3 +1,12 @@
+#![cfg_attr(
+    all(
+        feature = "desktop",
+        not(feature = "system-service"),
+        any(target_os = "linux", target_os = "macos")
+    ),
+    allow(dead_code)
+)]
+
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -627,16 +636,9 @@ fn validate_existing_database(path: &Path) -> Result<(), String> {
             row.get::<_, String>(0)
         })
         .map_err(|error| format!("读取现有数据库配置失败：{error}"))?;
-    let mut config: crate::config::AppConfig =
-        serde_json::from_str(&raw).map_err(|error| format!("解析现有数据库配置失败：{error}"))?;
-    if config.schema_version > crate::config::CURRENT_CONFIG_SCHEMA_VERSION {
-        return Err(format!(
-            "现有数据库配置版本 {} 高于当前支持的版本 {}",
-            config.schema_version,
-            crate::config::CURRENT_CONFIG_SCHEMA_VERSION
-        ));
-    }
-    crate::config::migrate_legacy_defaults(&mut config);
+    let mut config: crate::config::AppConfig = crate::config::decode_config(&raw)
+        .map_err(|error| format!("解析现有数据库配置失败：{error}"))?;
+    crate::config::migrate_config(&mut config, None)?;
     config
         .validate()
         .map_err(|error| format!("现有数据库配置不兼容：{error}"))
