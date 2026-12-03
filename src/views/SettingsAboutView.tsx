@@ -127,8 +127,13 @@ export function SettingsAboutView() {
         await installWindowsService();
         pushToast(t("Windows DNS 后台服务已安装并就绪"), "success");
       } else if (os === "macos") {
-        await installMacosService(Boolean(macosService?.needsRepair));
-        pushToast(t("macOS 后台服务已提交注册"), "success");
+        const status = await installMacosService(Boolean(macosService?.needsRepair));
+        if (status.approvalReset || status.requiresApproval) {
+          pushToast(t("后台服务已重新注册，请在“登录项与扩展”中重新授权 DnsBlackhole"), "warning");
+          await openMacosServiceSettings();
+        } else {
+          pushToast(t("macOS 后台服务已提交注册"), "success");
+        }
       }
       await refreshAll(true);
     } catch (error) {
@@ -547,9 +552,11 @@ export function SettingsAboutView() {
                             : t("未安装")
                         : macosService?.requiresApproval
                           ? t("等待系统设置批准")
-                          : macosService?.enabled
-                            ? t("已启用 v{p0}", { p0: macosService.serviceVersion ?? macosService.expectedVersion })
-                            : t("未注册")}
+                          : macosService?.blockedByLaunchd
+                            ? t("启动约束失效")
+                            : macosService?.enabled
+                              ? t("已启用 v{p0}", { p0: macosService.serviceVersion ?? macosService.expectedVersion })
+                              : t("未注册")}
                     </StatusBadge>
                   </div>
                   <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>

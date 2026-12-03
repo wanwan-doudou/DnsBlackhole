@@ -214,12 +214,19 @@ export function OverviewView() {
         return {
           tone: "warn" as const,
           label: macosService.needsRepair ? t("需修复") : t("未安装"),
-          detail: t("注册 macOS LaunchDaemon 后可在后台监听 53 端口"),
+          detail: macosService.blockedByLaunchd
+            ? t("系统拒绝执行新版后台服务（升级后启动约束失效），修复会重新注册并需要在系统设置中重新授权")
+            : t("注册 macOS LaunchDaemon 后可在后台监听 53 端口"),
           actionLabel: t("安装或修复"),
           onAction: async () => {
-            await installMacosService(Boolean(macosService.needsRepair));
+            const status = await installMacosService(Boolean(macosService.needsRepair));
             await refreshAll(true);
-            pushToast(t("已提交 macOS 后台服务注册"), "success");
+            if (status.approvalReset || status.requiresApproval) {
+              pushToast(t("后台服务已重新注册，请在“登录项与扩展”中重新授权 DnsBlackhole"), "warning");
+              await openMacosServiceSettings();
+            } else {
+              pushToast(t("已提交 macOS 后台服务注册"), "success");
+            }
           },
         };
       }

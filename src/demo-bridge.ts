@@ -987,6 +987,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         expectedVersion: "0.3.0",
         serviceVersion: "0.3.0",
         needsRepair: false,
+        blockedByLaunchd: false,
+        approvalReset: false,
       };
       return respond(status);
     }

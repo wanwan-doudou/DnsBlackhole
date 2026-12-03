@@ -5,7 +5,7 @@ mod platform;
 mod tests;
 use crate::{config::AppConfig, performance, privileged_bridge, tray};
 use std::{io, time::Instant};
-use tauri::WindowEvent;
+use tauri::{Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -108,8 +108,16 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 {
                     privileged_bridge::cleanup_legacy_launch_agent();
-                    if let Err(e) = privileged_bridge::ensure_macos_service_current() {
-                        eprintln!("{e}");
+                    match privileged_bridge::ensure_macos_service_current() {
+                        // 应用升级后 launchd 记录的启动约束失效，刚做了注销重装：
+                        // macOS 26 的注销会清掉用户在系统设置里的批准，直接打开登录项页面，
+                        // 避免用户只看到“需修复”却不知道去哪里重新授权。
+                        Ok(status) if status.approval_reset => {
+                            let _ = handle
+                                .run_on_main_thread(privileged_bridge::macos_service_open_settings);
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("{e}"),
                     }
                 }
                 #[cfg(windows)]
@@ -134,7 +142,6 @@ pub fn run() {
             if webview.label() == "main"
                 && matches!(page.event(), tauri::webview::PageLoadEvent::Started)
             {
-                use tauri::Manager;
                 tray::page_loading(webview.app_handle());
             }
         })
