@@ -248,7 +248,7 @@ function fallbackPlatformInfo(isDesktop: boolean): PlatformInfo {
   return {
     os,
     arch: "unknown",
-    app_version: "0.3.0",
+    app_version: "0.3.1",
     runtime_kind: isDesktop ? "desktop" : "web_admin",
     lan_ipv4: [],
     lan_ipv6: [],
@@ -277,7 +277,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [clientEditPrefill, setClientEditPrefill] = useState<ClientEditPrefill | null>(null);
 
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.3.1");
   const [webAuthState, setWebAuthState] = useState<WebAuthState | null>(isDesktop ? { passwordConfigured: true, authenticated: true } : null);
   const [webAuthNotice, setWebAuthNotice] = useState<string | null>(null);
   const [webAuthError, setWebAuthError] = useState<string | null>(null);

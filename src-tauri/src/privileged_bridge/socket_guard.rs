@@ -24,12 +24,12 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn check_base_directory(is_dir: bool, uid: u32, owner: u32) -> Result<(), String> {
+fn check_base_directory(is_dir: bool, uid: u32, mode: u32, owner: u32) -> Result<(), String> {
     // 基础运行目录属于操作系统而非本服务：macOS 的 /var/run 固定为 root:daemon 0775，
-    // 不能按“仅所有者可写”要求，否则 daemon 永远建不了 socket。这里只校验它是目录且
-    // 属于服务账户（普通用户无法替换），真正的防护落在下面服务专属子目录的严格检查上。
-    if !is_dir || uid != owner {
-        return Err("IPC 运行目录必须存在且由服务账户拥有".into());
+    // 不能按“仅所有者可写”要求，否则 daemon 永远建不了 socket。这里校验它是目录、
+    // 属于服务账户且不可全局写入（拒绝 o+w），真正的严格防护落在下面服务专属子目录的检查上。
+    if !is_dir || uid != owner || mode & 0o002 != 0 {
+        return Err("IPC 运行目录必须存在、由服务账户拥有且不可全局写入".into());
     }
     Ok(())
 }
@@ -58,7 +58,7 @@ pub(super) fn prepare_socket(path: &std::path::Path, owner: u32) -> Result<(), S
     let base = dir.parent().ok_or("IPC 路径缺少运行目录")?;
     let verify_base = |p| {
         let meta = fs::symlink_metadata(p).map_err(|e| format!("读取 IPC 运行目录失败：{e}"))?;
-        check_base_directory(meta.is_dir(), meta.uid(), owner)
+        check_base_directory(meta.is_dir(), meta.uid(), meta.mode(), owner)
     };
     let verify_dir = |p| {
         let meta = fs::symlink_metadata(p).map_err(|e| format!("读取 IPC 目录失败：{e}"))?;
@@ -101,10 +101,16 @@ mod tests {
 
     #[test]
     fn socket_nodes_require_expected_type_owner_and_directory_mode() {
-        // macOS 的 /var/run 是 root:daemon 0775，基础目录只校验归属
-        assert!(check_base_directory(true, 0, 0).is_ok());
-        for (dir, uid) in [(false, 0), (true, 501)] {
-            assert!(check_base_directory(dir, uid, 0).is_err());
+        // macOS 的 /var/run 是 root:daemon 0775，基础目录允许组可写但仍拒绝全局可写
+        assert!(check_base_directory(true, 0, 0o755, 0).is_ok());
+        assert!(check_base_directory(true, 0, 0o775, 0).is_ok());
+        for (dir, uid, mode) in [
+            (false, 0, 0o775),
+            (true, 501, 0o755),
+            (true, 0, 0o777),
+            (true, 0, 0o757),
+        ] {
+            assert!(check_base_directory(dir, uid, mode, 0).is_err());
         }
         assert!(check_directory(true, 0, 0o755, 0).is_ok());
         for (dir, uid, mode) in [

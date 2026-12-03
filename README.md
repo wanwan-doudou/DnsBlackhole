@@ -1,261 +1,177 @@
+<div align="center">
+
+<img src="src-tauri/icons/128x128.png" alt="DnsBlackhole" width="76" height="76" />
+
 # DnsBlackhole
 
-DnsBlackhole 是一个面向个人电脑和家庭/小型网络的 DNS 转发与过滤工具，使用 Rust、TypeScript 和 Tauri 2 构建。
+**面向 Windows 与 macOS 的轻量本地 DNS 转发、广告过滤与网络诊断桌面工具**
 
-[下载最新版](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest) · [发布记录](https://github.com/wanwan-doudou/DnsBlackhole/releases) · [MIT License](LICENSE)
+使用 Rust、React 19、TypeScript 与 Tauri 2 构建 · 后台系统服务常驻守护，关闭界面不中断解析
 
-它可以覆盖两种范围，范围取决于谁把 DNS 指向它，而不是取决于安装包属于哪个操作系统：
+[下载最新版](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest) · [发布记录](https://github.com/wanwan-doudou/DnsBlackhole/releases) · [界面预览](#界面预览) · [快速开始](#快速开始) · [MIT License](LICENSE)
 
-- **保护一台设备**：接管本机 DNS，或在这台设备上手工填写 DnsBlackhole 的地址。
-- **保护多台设备或整个局域网**：让路由器/DHCP 下发 DnsBlackhole 的地址，或在各设备上手工填写。
+</div>
 
-Windows、macOS 或 Linux 主机只要长期在线、允许局域网访问并被其它设备选作 DNS，都可以服务整个局域网。不同发布物的主要区别是安装、管理和系统集成方式；它们共用同一套 DNS 内核，包括远程黑名单、自定义规则、DNS 重写、加密上游、缓存、查询日志、统计和客户端访问控制。
+---
 
-## 选择发布物
+DnsBlackhole 共用一套高性能 Rust DNS 内核，集成了加密上游（DoH / DoT / DoQ）、远程黑名单订阅、自定义规则、本地 DNS 重写、缓存预取、查询日志、客户端策略、全链路诊断与本机系统 DNS 一键接管能力。
 
-| 发布物 | 适合场景 | 运行要求 | 当前验证范围 |
+你可以按需覆盖两种使用范围：
+
+- **保护当前电脑**：一键接管本机系统 DNS（自动备份原网卡 DNS 设置，随时一键恢复），无需手工改网络配置。
+- **保护整个局域网**：在常开电脑上监听局域网地址并放行 53 端口，让路由器 / DHCP 或局域网设备将 DNS 指向本机即可。
+
+> DnsBlackhole 是面向个人电脑和家庭 / 小型网络的本地 DNS 转发与过滤工具，不是面向公网的权威 DNS 或递归解析器。
+
+## 界面预览
+
+### 守护概览（支持浅色 / 深色主题自动适配）
+
+首页以四步保护链路直观呈现后台服务、DNS 解析引擎、本机系统 DNS 接管与过滤规则状态，下方汇总查询量、拦截率、缓存命中率、DNS 报文流量趋势与热门域名排行。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/overview-light.png" />
+  <img alt="DnsBlackhole 守护概览" src="docs/screenshots/overview-light.png" />
+</picture>
+
+### 查询日志与规则检查器
+
+支持按域名、客户端、状态实时筛选与导出；点击任意记录即可展开右侧详情检查器，查看规则命中链、应答记录与耗时，并支持一键放行、添加重写或发起深度诊断。
+
+[![DnsBlackhole 查询日志与详情检查器](docs/screenshots/query-logs.png)](docs/screenshots/query-logs.png)
+
+<details>
+<summary><strong>查看更多界面截图（深色模式 / 客户端与策略 / 过滤与重写 / DNS 引擎 / 全链路诊断 / 设置）</strong></summary>
+
+<br />
+
+| macOS 深色主题概览 | 全链路 DNS 诊断 |
+| --- | --- |
+| [![macOS 深色主题守护概览](docs/screenshots/overview-dark.png)](docs/screenshots/overview-dark.png) | [![全链路分步 DNS 诊断](docs/screenshots/diagnostics.png)](docs/screenshots/diagnostics.png) |
+
+| 客户端与策略 | 过滤与重写 |
+| --- | --- |
+| [![活跃设备洞察与策略计划](docs/screenshots/clients.png)](docs/screenshots/clients.png) | [![远程黑名单订阅与精选规则目录](docs/screenshots/filtering.png)](docs/screenshots/filtering.png) |
+
+| DNS 引擎与加密上游 | 设置、系统服务与本机 DNS 接管 |
+| --- | --- |
+| [![加密上游与监听分流配置](docs/screenshots/dns-engine.png)](docs/screenshots/dns-engine.png) | [![系统服务管理与数据目录迁移](docs/screenshots/settings.png)](docs/screenshots/settings.png) |
+
+</details>
+
+## 支持平台与安装包
+
+| 平台 | 发布产物 | 运行要求 | 后台服务与系统集成 |
 | --- | --- | --- | --- |
-| Windows NSIS/MSI（x64） | 本机使用或常开电脑上的局域网 DNS | Windows x64 | Windows CI、Windows 11 x64 |
-| macOS Universal DMG | 本机使用或常开电脑上的局域网 DNS | Apple 芯片或 Intel Mac | Universal 构建、实机安装/升级与后台服务 |
-| Linux 容器 | 本机或局域网使用；适合 NAS、小主机和服务器 | amd64 Linux + Docker | Ubuntu 26.04 amd64；镜像基底为 Debian bookworm |
-| Ubuntu Server DEB（amd64） | 宿主直装；本机或局域网使用 | Ubuntu 26.04 amd64 + systemd | Ubuntu 26.04 amd64 |
+| **Windows（x64）** | `DnsBlackhole_<版本>_x64_en-US.msi`（推荐）<br />`DnsBlackhole_<版本>_x64-setup.exe`（NSIS） | Windows 10 / 11 x64 | 自动注册独立 Windows 系统服务，开机守护 53 端口；支持按网卡备份与恢复系统 DNS；NSIS 版支持应用内在线更新 |
+| **macOS（Universal）** | `DnsBlackhole_<版本>_universal.dmg` | Apple 芯片（arm64）或 Intel（x64）Mac | 通过 `SMAppService` 注册系统级 LaunchDaemon；支持多网络服务事务化系统 DNS 接管与系统代理自动识别 |
+
+> **Windows 安装包选择建议**：优先使用 **MSI**（Windows 原生安装器，适合日常安装与企业部署，可避免第三方杀毒软件误报 NSIS 插件）；如需在应用内直接在线更新，可使用 **NSIS**（`*-setup.exe`）。
 
 ## 快速开始
 
-### Windows / macOS 桌面版
+### Windows
 
-1. 打开 [最新 Release](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest)。
-2. Windows 可下载 `DnsBlackhole_<版本>_x64_en-US.msi`（Windows 原生安装包，避免第三方 NSIS 插件误报，适合日常安装与企业部署）或 `DnsBlackhole_<版本>_x64-setup.exe`（NSIS 安装包，支持应用内自动更新）。
-3. macOS 下载 Universal DMG，将应用拖入“应用程序”。
-4. 启动应用并安装后台 DNS 服务；服务状态与保护健康度会在首页四步闭环和系统托盘中实时同步。
-5. 在“过滤与重写”中更新已启用的远程清单，或从精选目录一键添加过滤清单与加密上游。
-6. 在“概览”或“设置与关于”中一键接管本机 DNS（Windows 与 macOS 均支持带备份与回滚的事务化接管与恢复），也可使用“诊断与安全”或 `Ctrl/Cmd+K` 命令面板对任意域名执行全链路解析诊断。
+1. 打开 [最新 Release](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest)，下载 `DnsBlackhole_<版本>_x64_en-US.msi`（或 `DnsBlackhole_<版本>_x64-setup.exe`）。
+2. 双击完成安装，安装程序会自动注册并启动 `DnsBlackholeService` 后台服务（关闭桌面窗口不会停止 DNS 解析）。
+3. 打开 **DnsBlackhole**，进入 **过滤与重写**，点击 **立即更新全部** 下载并编译已启用的远程黑名单。
+4. 回到 **概览**（或 **设置与关于**），点击 **一键接管 DNS** 将本机网卡指向 DnsBlackhole；卸载或点击 **恢复 DNS** 时会自动还原原 DNS 设置。
 
-Windows 和 macOS 桌面版也能为局域网设备提供 DNS：让后台服务监听局域网地址，按系统要求允许实际 DNS 端口的 UDP/TCP 入站流量，再把路由器或设备的 DNS 指向这台电脑。Windows 当前不会自动创建防火墙规则。若电脑本来就常年在线，可以直接承担局域网 DNS；NAS、小主机或服务器场景通常更适合 Linux 容器或 Server DEB。
+### macOS
 
-### Linux 容器（推荐）
+1. 打开 [最新 Release](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest)，下载 `DnsBlackhole_<版本>_universal.dmg`，将应用拖入 **应用程序** 文件夹。
+2. 首次打开若系统提示无法验证开发者（自签名版本未经 Apple 公证），请前往 **系统设置 → 隐私与安全性** 点击 **仍要打开**，或在终端执行：
+   ```bash
+   xattr -cr /Applications/DnsBlackhole.app
+   ```
+3. 启动应用后，在 **概览** 或 **设置与关于** 点击 **安装或修复** 注册后台 LaunchDaemon，并前往 **系统设置 → 通用 → 登录项与扩展** 批准 **DnsBlackhole**。
+4. 在 **过滤与重写** 更新已启用的远程清单，随后点击 **一键接管 DNS** 即可启用本机系统保护。
 
-下面的方式不需要 clone 仓库，并在第一次启动前通过 Docker secret 设置管理密码。
+### 共享给局域网设备
 
-先在 `compose.yaml` 同目录创建 `dnsblackhole-admin-password.txt`，内容为至少 8 个字符的管理密码。Compose 的本地 secret 会保留宿主文件的属主和权限，因此要让镜像内固定的 UID 10001 独占读取：
+1. 在 **DNS 引擎** 确认监听地址为 `0.0.0.0:53`（以及按需启用 IPv6 `[::]:53`），并在 **客户端与策略** 中核对允许访问的局域网段。
+2. 在系统防火墙中放行 53 端口的 UDP / TCP 入站流量（Windows 不会自动创建防火墙入站规则）。
+3. 将路由器 DHCP 下发的 DNS 地址（或其它设备的 DNS 设置）指向 **概览** 右上角显示的本机局域网 IP 即可。
 
-```bash
-sudo chown 10001:10001 dnsblackhole-admin-password.txt
-sudo chmod 400 dnsblackhole-admin-password.txt
-```
+## 核心功能
 
-然后保存以下 `compose.yaml`：
+### 加密上游与分流路由
 
-```yaml
-name: dnsblackhole
+- 支持普通 UDP DNS、**DoH**（`https://`）、**DoT**（`tls://`）与 **DoQ**（`quic://`），内置常用加密上游精选目录。
+- 支持独立的 Fallback 后备服务器与纯 IP Bootstrap DNS（避免解析上游域名时产生循环依赖）。
+- 支持 **负载均衡**、**并行请求** 和 **最快的 IP 地址** 三种调度策略，以及上游 DNSSEC 验证检查（AD / SERVFAIL）。
+- 支持按域名规则与按客户端 IP / CIDR 指定专用上游分流。
 
-services:
-  dnsblackhole:
-    # 生产环境建议改成 Release 页中的具体版本标签
-    image: ghcr.io/wanwan-doudou/dnsblackhole:latest
-    restart: unless-stopped
-    environment:
-      DNSBLACKHOLE_CONTAINER: "1"
-    command:
-      - serve
-      - --data-dir
-      - /var/lib/dnsblackhole
-      - --web-listen
-      - 0.0.0.0:3000
-      - --admin-password-file
-      - /run/secrets/dnsblackhole_admin_password
-    ports:
-      - "0.0.0.0:53:53/udp"
-      - "0.0.0.0:53:53/tcp"
-      - "0.0.0.0:3000:3000/tcp"
-    volumes:
-      - dnsblackhole-data:/var/lib/dnsblackhole
-    secrets:
-      - dnsblackhole_admin_password
-    tmpfs:
-      - /run/dnsblackhole:mode=0755,uid=10001,gid=10001
-    read_only: true
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_BIND_SERVICE
-    stop_grace_period: 20s
+### 过滤清单与本地重写
 
-volumes:
-  dnsblackhole-data:
+- 管理远程过滤清单，内置精选规则目录，支持定时自动更新与系统代理下载；更新失败自动保留上一份有效缓存。
+- 支持自定义黑名单、放行规则（allowlist）、`$important`、`$badfilter`、`$dnstype` 与 `$denyallow`。
+- 支持 A、AAAA、CNAME、TXT、MX、SRV、PTR 与 RCODE 类型的本地 DNS 重写，提供表格与文本双视图无损切换，可选并入系统 `hosts`。
+- 支持零地址、NXDOMAIN、REFUSED 与自定义 IP 拦截响应；规则与重写保存后热更新，无需重启 DNS 服务。
 
-secrets:
-  dnsblackhole_admin_password:
-    file: ./dnsblackhole-admin-password.txt
-```
+### 查询日志、流量统计与客户端策略
 
-启动并查看状态：
+- 查询日志支持多维筛选、排序、稳定游标分页、保存视图、CSV 导出与右侧详情检查器。
+- 仪表盘提供查询量、拦截率、缓存命中率、上下行与缓存节省流量统计，以及请求/拦截域名与客户端排行。
+- 客户端中心聚合活跃设备洞察（本地私有 PTR 反查，绝不向公共 DNS 泄露内网地址），支持设备别名、策略组、周期计划、内置家庭保护与每客户端限速。
 
-```bash
-docker compose pull
-docker compose up -d
-docker compose ps
-docker compose logs dnsblackhole
-```
+### 全链路诊断、安全防护与桌面体验
 
-浏览器打开 `http://<宿主地址>:3000`，使用预设密码登录。数据卷里已有密码时，密码文件不会覆盖它；密码文件无效时 DNS 会继续运行，但 Web 管理不会启动，修正文件后重启容器即可。
+- 内置全链路 DNS 诊断器与 `Ctrl/Cmd + K` 命令面板，覆盖 11 种常见记录类型，分阶段展示访问控制、重写、规则、分流、缓存与上游响应结果。
+- 默认开启 DNS Rebinding 防护、CNAME Cloaking 检测与私有地址本地反查保护；支持导出严格脱敏的诊断报告。
+- 支持浅色 / 深色主题与中英文零刷新切换（保留未保存草稿）、底部悬浮保存条、Watchdog 异常自恢复、数据目录迁移与只读监控指标接口。
 
-生产环境应把镜像固定到具体版本，并把三个端口的 `0.0.0.0` 换成实际需要监听的宿主地址。host network、IPv6、升级、反向代理、首次配置和数据持久化见 [Docker 部署文档](docs/deployment/docker.md)。
+## 规则语法速查
 
-### Ubuntu Server DEB
+支持常见 AdGuard Home 过滤规则子集：
 
-从 Release 下载 amd64 Server 包。安装前先创建仅 root 可读的首启密码文件，避免服务启动到首次设置状态后被局域网内其它设备抢先设置：
-
-```bash
-sudo install -d -m 700 /etc/dnsblackhole
-read -rsp "DnsBlackhole 管理密码：" dnsblackhole_admin_password
-echo
-printf '%s\n' "$dnsblackhole_admin_password" \
-  | sudo tee /etc/dnsblackhole/admin-password >/dev/null
-unset dnsblackhole_admin_password
-sudo chmod 600 /etc/dnsblackhole/admin-password
-sudo dpkg -i dnsblackhole-server_<版本>_amd64.deb
-```
-
-服务会自动启用并启动，Web 管理地址默认为 `http://<主机地址>:3000`。确认能够使用预设密码登录后，可以删除首启文件；密码已经保存在独立凭据表中：
-
-```bash
-sudo rm /etc/dnsblackhole/admin-password
-```
-
-如果安装时没有提供有效密码文件，DNS 仍会运行，但 Web 管理不会监听。此时可从本机设置密码并重启服务：
-
-```bash
-sudo dnsblackhole-cli web-auth set-password
-sudo systemctl restart dnsblackhole
-```
-
-安装不会自动接管宿主 DNS；需要时在后台操作，或使用本机 CLI：
-
-```bash
-sudo dnsblackhole-cli system-dns takeover
-sudo dnsblackhole-cli system-dns status
-sudo dnsblackhole-cli system-dns restore
-```
-
-Ubuntu 默认的 `systemd-resolved` stub 通常会先占用回环地址的 53 端口。首次安装后、尚未接管系统 DNS 时，systemd 服务与 Web 管理可以正常运行，但默认的 `0.0.0.0:53` DNS 监听会显示端口被占用；执行上面的 `takeover` 后会关闭 stub 监听并启动 DNS。若只想服务局域网而不接管宿主，请先在 Web 后台把监听地址收窄为主机的局域网 IP，再启动 DNS。
-
-忘记 Web 管理密码时：
-
-```bash
-sudo dnsblackhole-cli web-auth status
-sudo dnsblackhole-cli web-auth reset
-```
-
-查看服务日志：
-
-```bash
-sudo journalctl -u dnsblackhole -f
-```
-
-## 主要能力
-
-### DNS 上游
-
-- 支持普通 UDP DNS、DoH、DoT 和 DoQ。
-- 支持独立的 Fallback 与 Bootstrap DNS。
-- 可按查询域名或客户端 IP/CIDR 选择上游。
-- 支持负载均衡、并行请求和“最快的 IP 地址”模式。
-- 可请求上游执行 DNSSEC 验证，并检查 AD/SERVFAIL 结果。
-
-常见上游格式：
-
-| 类型 | 示例 |
+| 语法示例 | 行为说明 |
 | --- | --- |
-| UDP DNS | `223.5.5.5`、`[2400:3200::1]:53` |
-| DoH | `https://dns.alidns.com/dns-query` |
-| DoT | `tls://dns.example.com:853` |
-| DoQ | `quic://dns.example.com:853` |
-
-Bootstrap DNS 只接受 IP 或 `IP:端口`，避免解析上游主机名时形成依赖循环。
-
-### 过滤与重写
-
-- 管理远程过滤清单，提供内置精选过滤清单与加密上游目录，更新失败时保留上一份有效缓存。
-- 支持本地黑名单、allowlist、`important`、`badfilter`、DNS 类型限制和 `denyallow`。
-- 支持 A、AAAA、CNAME、TXT、MX、SRV、PTR 和 RCODE 类型的 DNS 重写，桌面端提供表格与文本双视图无损编辑。
-- 支持零地址、NXDOMAIN、REFUSED 和自定义 IP 拦截响应。
-- 可选把系统 hosts 文件并入重写表。
-- 规则和重写保存后热更新，不需要重启 DNS 服务。
-
-### 查询、客户端与诊断
-
-- 查询日志支持筛选、排序、稳定游标分页、保存视图、右侧详情抽屉检查与导出。
-- 仪表盘提供保护健康评分、趋势、拦截率、流量统计、域名、客户端、过滤器、上游和缓存统计。
-- 支持客户端洞察（含本地私有反查）、客户端名称映射、策略组、周期计划和常用服务分类拦截。
-- 支持全链路 DNS 诊断（A/AAAA/CNAME/TXT/MX/SRV/NS/SOA/PTR/HTTPS/SVCB），逐阶段展示规则命中、重写、缓存与上游结果。
-- 支持允许/拒绝客户端列表、每客户端限速和客户端 IP 匿名化。
-- 查询日志、统计数据库和过滤器缓存可迁移到自定义目录。
-
-### 安全与运行维护
-
-- Linux Web 管理使用独立密码、内存会话和登录失败限速。
-- DNS Rebinding Protection 与 CNAME cloaking 检测默认启用。
-- 私有地址反查默认在本地返回 NXDOMAIN，避免把内网地址泄漏给公共 DNS。
-- 远程清单和 DoH 默认只允许 HTTPS；HTTP 需要显式开启。
-- 支持健康检查、异常恢复、只读 REST 状态和 Prometheus 指标。
-- 容器以固定非 root 用户运行，根文件系统可保持只读，不需要 `privileged` 或 `NET_ADMIN`。
-
-## 默认边界
-
-DnsBlackhole 默认监听 `0.0.0.0:53` 和 `[::]:53`，并允许回环、私有 IPv4、ULA IPv6 与链路本地 IPv6 客户端。这适合可信家庭网络，但不代表可以暴露到公网。
-
-- 只保护当前机器时，把 IPv4 监听地址改为 `127.0.0.1`，IPv6 改为 `::1` 或关闭。
-- 服务局域网时，限制宿主防火墙、管理端口和允许客户端网段。
-- Web 管理密码不能替代 HTTPS。跨越不可信网络时应使用可信反向代理或 VPN。
-- DnsBlackhole 是 DNS 转发器，不是权威 DNS，也不在本地完成完整 DNSSEC 信任链验证。
-- 容器不会修改宿主的 `/etc/resolv.conf`、systemd-resolved 或 NetworkManager。
-
-## 规则语法
-
-当前支持常见 AdGuard Home 规则子集：
-
-| 写法 | 行为 |
-| --- | --- |
-| `||example.org^` | 拦截域名及其子域名 |
-| `@@||example.org^` | 放行域名及其子域名 |
-| `0.0.0.0 example.org` | hosts 风格黑名单 |
-| `*.example.org` | 拦截域名及其子域名 |
-| `example.org` | 只拦截当前域名 |
+| `\|\|example.org^` | 拦截域名及其全部子域名 |
+| `@@\|\|example.org^` | 放行域名及其全部子域名 |
+| `0.0.0.0 example.org` | hosts 风格域名拦截 |
+| `*.example.org` | 拦截域名及其全部子域名 |
+| `example.org` | 仅拦截精确域名 |
 | `$important` | 提高规则优先级 |
 | `$badfilter` | 禁用完全匹配的目标规则 |
-| `$dnstype=A|AAAA` | 限制 DNS 查询类型 |
+| `$dnstype=A\|AAAA` | 仅对指定 DNS 记录类型生效 |
 | `$denyallow=safe.example.org` | 从父域匹配中排除指定域名 |
-| `$dnsrewrite=1.2.3.4` | 返回指定重写结果 |
+| `$dnsrewrite=1.2.3.4` | 返回指定 IP 重写结果 |
 | `$dnsrewrite=NOERROR;TXT;hello` | 使用完整 DNS 重写格式 |
 
-正则表达式和未知高级修饰符暂不支持，会被忽略并计入规则分析统计。
+> 正则表达式与未知高级修饰符暂不支持，编译时会自动忽略并计入规则分析统计。
 
-## 测试 DNS
+## 默认安全边界
 
-不修改系统 DNS 时，可以直接查询本机监听地址：
+- 默认监听 `0.0.0.0:53` 与 `[::]:53`，默认仅允许回环、私有 IPv4、ULA IPv6 与链路本地 IPv6 客户端访问；请勿将本工具直接暴露到公网。
+- 若仅保护当前电脑，可在 **DNS 引擎** 中将 IPv4 监听地址收窄为 `127.0.0.1`、IPv6 收窄为 `::1`。
+- 远程过滤清单与 DoH 默认仅允许 HTTPS，HTTP 需显式开启。
+
+## 验证 DNS 解析
+
+不修改系统 DNS 时，也可以直接向本机 53 端口发起测试查询：
 
 ```powershell
+# Windows (PowerShell)
 nslookup -port=53 example.com 127.0.0.1
 ```
 
 ```bash
+# macOS (Terminal)
 dig @127.0.0.1 -p 53 example.com
 ```
 
-从其它设备测试时，把 `127.0.0.1` 换成运行 DnsBlackhole 的主机地址。局域网查询超时而本机正常，通常说明宿主防火墙、端口映射或网络配置阻止了入站流量。
-
 ## 本地开发
 
-使用 `.node-version` 指定的 Node.js LTS、`package.json` 指定的 pnpm 和
-`rust-toolchain.toml` 指定的 Rust 工具链，并安装 Tauri 2 对应的系统依赖。
+使用 `.node-version` 指定的 Node.js、`package.json` 指定的 pnpm 与 `rust-toolchain.toml` 指定的 Rust 工具链，并安装 Tauri 2 对应系统依赖。
 
 ```bash
 pnpm install
 pnpm tauri:dev
 ```
 
-常用检查：
+常用检查与测试命令：
 
 ```bash
 pnpm test
@@ -265,9 +181,10 @@ python scripts/check-controls.py
 python scripts/check-api-parity.py
 cargo test --manifest-path src-tauri/Cargo.toml
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-DNS 热路径基准：
+DNS 热路径性能基准：
 
 ```bash
 cargo bench --manifest-path src-tauri/Cargo.toml --features bench --bench dns_hot_path

@@ -130,8 +130,14 @@ fn ensure_macos_service_with(probe_attempts: usize) -> Result<MacosServiceStatus
 /// 反复尝试只会让用户不断重新授权却没有任何改善。
 static AUTO_RESET_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
-/// 注销重装后重新取状态：重新注册会让 macOS 26 丢掉用户批准，
-/// 用 `approval_reset` 让前端引导用户去系统设置重新授权。
+/// 注销重装后只有批准确实失效或服务尚未就绪时，才需要弹出系统设置引导重新授权；
+/// 若新系统保留了批准且服务已正常响应，无需打扰用户。
+fn needs_approval_prompt(status: &MacosServiceStatus) -> bool {
+    status.requires_approval || !status.enabled || status.service_version.is_none()
+}
+
+/// 注销重装后重新取状态：部分 macOS 版本（如 macOS 26）注销会丢掉用户批准，
+/// 仅在批准失效或服务仍未就绪时置 `approval_reset`，让前端引导用户去系统设置重新授权。
 fn reset_registration_status() -> Result<MacosServiceStatus, String> {
     if AUTO_RESET_ATTEMPTED.swap(true, Ordering::AcqRel) {
         return Ok(status_with_runtime(current_raw_status(), None));
@@ -142,7 +148,7 @@ fn reset_registration_status() -> Result<MacosServiceStatus, String> {
         .then(|| probe_service(RESTART_PROBE_ATTEMPTS).ok())
         .flatten();
     let mut status = status_with_runtime(raw, hello);
-    status.approval_reset = true;
+    status.approval_reset = needs_approval_prompt(&status);
     Ok(status)
 }
 
@@ -166,7 +172,7 @@ pub fn macos_service_install(force: bool) -> Result<MacosServiceStatus, String> 
     // 数据库都需要时间，用重启级探测窗口等待就绪，避免把启动中的服务误判为异常、
     // 引导用户反复点击“安装或修复”。
     let mut status = ensure_macos_service_with(RESTART_PROBE_ATTEMPTS)?;
-    status.approval_reset |= reset;
+    status.approval_reset |= reset && needs_approval_prompt(&status);
     Ok(status)
 }
 
@@ -503,6 +509,31 @@ mod tests {
         let job = LaunchdJob::parse(output);
         assert!(!job.is_spawn_failed());
         assert!(!job.needs_registration_reset());
+    }
+
+    #[test]
+    fn approval_prompt_skipped_when_reset_preserves_running_service() {
+        let ready = MacosServiceStatus {
+            state: MacosServiceState::Enabled,
+            enabled: true,
+            requires_approval: false,
+            expected_version: EXPECTED_SERVICE_VERSION.to_string(),
+            service_version: Some(EXPECTED_SERVICE_VERSION.to_string()),
+            needs_repair: false,
+            blocked_by_launchd: false,
+            approval_reset: false,
+        };
+        assert!(!needs_approval_prompt(&ready));
+
+        let mut requires_approval = ready.clone();
+        requires_approval.enabled = false;
+        requires_approval.requires_approval = true;
+        requires_approval.service_version = None;
+        assert!(needs_approval_prompt(&requires_approval));
+
+        let mut starting_or_blocked = ready;
+        starting_or_blocked.service_version = None;
+        assert!(needs_approval_prompt(&starting_or_blocked));
     }
 
     #[test]

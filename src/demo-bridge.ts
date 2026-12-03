@@ -481,12 +481,12 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
     case "web_auth_change_password":
       return respond(undefined);
     case "get_web_version":
-      return respond("0.3.0");
+      return respond("0.3.1");
     case "get_platform_info": {
       const info: PlatformInfo = {
         os: mode === "macos" ? "macos" : mode === "web" ? "linux" : "windows",
         arch: mode === "macos" ? "aarch64" : "x86_64",
-        app_version: "0.3.0",
+        app_version: "0.3.1",
         runtime_kind: mode === "web" ? "web_admin" : "desktop",
         lan_ipv4: ["192.168.1.12"],
         lan_ipv6: ["fd00::12"],
@@ -525,8 +525,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         service_ready: true,
         service_needs_repair: false,
         service_requires_approval: false,
-        service_version: "0.3.0",
-        expected_version: "0.3.0",
+        service_version: "0.3.1",
+        expected_version: "0.3.1",
         dns_running: status.running,
         protection_paused: status.protection_paused,
         protection_paused_until: status.protection_paused_until,
@@ -932,8 +932,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         running: true,
         ready: true,
         ipcReady: true,
-        expectedVersion: "0.3.0",
-        serviceVersion: "0.3.0",
+        expectedVersion: "0.3.1",
+        serviceVersion: "0.3.1",
         needsRepair: false,
         diagnostic: null,
       };
@@ -946,8 +946,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         running: true,
         ready: true,
         ipcReady: true,
-        expectedVersion: "0.3.0",
-        serviceVersion: "0.3.0",
+        expectedVersion: "0.3.1",
+        serviceVersion: "0.3.1",
         needsRepair: false,
         diagnostic: null,
       });
@@ -984,8 +984,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         state: "enabled",
         enabled: true,
         requiresApproval: false,
-        expectedVersion: "0.3.0",
-        serviceVersion: "0.3.0",
+        expectedVersion: "0.3.1",
+        serviceVersion: "0.3.1",
         needsRepair: false,
         blockedByLaunchd: false,
         approvalReset: false,
