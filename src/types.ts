@@ -58,6 +58,10 @@ export type MacosServiceStatus = {
   expectedVersion: string;
   serviceVersion: string | null;
   needsRepair: boolean;
+  /** launchd 已把服务判为 spawn failed：升级后启动约束失效，需注销重装 */
+  blockedByLaunchd: boolean;
+  /** 本次调用注销并重新注册了服务，macOS 26 会清掉批准状态，需重新授权 */
+  approvalReset: boolean;
 };
 
 export type MacosSystemDnsServiceStatus = {

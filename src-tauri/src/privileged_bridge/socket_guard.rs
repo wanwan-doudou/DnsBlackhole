@@ -24,6 +24,16 @@ impl Drop for ConnectionSlot {
     }
 }
 
+fn check_base_directory(is_dir: bool, uid: u32, owner: u32) -> Result<(), String> {
+    // 基础运行目录属于操作系统而非本服务：macOS 的 /var/run 固定为 root:daemon 0775，
+    // 不能按“仅所有者可写”要求，否则 daemon 永远建不了 socket。这里只校验它是目录且
+    // 属于服务账户（普通用户无法替换），真正的防护落在下面服务专属子目录的严格检查上。
+    if !is_dir || uid != owner {
+        return Err("IPC 运行目录必须存在且由服务账户拥有".into());
+    }
+    Ok(())
+}
+
 fn check_directory(is_dir: bool, uid: u32, mode: u32, owner: u32) -> Result<(), String> {
     if !is_dir || uid != owner || mode & 0o022 != 0 {
         return Err("IPC 目录必须由服务账户拥有，且只有所有者可写".into());
@@ -46,11 +56,15 @@ pub(super) fn prepare_socket(path: &std::path::Path, owner: u32) -> Result<(), S
     };
     let dir = path.parent().ok_or("IPC 路径缺少父目录")?;
     let base = dir.parent().ok_or("IPC 路径缺少运行目录")?;
+    let verify_base = |p| {
+        let meta = fs::symlink_metadata(p).map_err(|e| format!("读取 IPC 运行目录失败：{e}"))?;
+        check_base_directory(meta.is_dir(), meta.uid(), owner)
+    };
     let verify_dir = |p| {
         let meta = fs::symlink_metadata(p).map_err(|e| format!("读取 IPC 目录失败：{e}"))?;
         check_directory(meta.is_dir(), meta.uid(), meta.mode(), owner)
     };
-    verify_dir(base)?;
+    verify_base(base)?;
     match fs::DirBuilder::new().mode(0o755).create(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
             return Err(format!("创建 IPC 目录失败：{e}"));
@@ -87,6 +101,11 @@ mod tests {
 
     #[test]
     fn socket_nodes_require_expected_type_owner_and_directory_mode() {
+        // macOS 的 /var/run 是 root:daemon 0775，基础目录只校验归属
+        assert!(check_base_directory(true, 0, 0).is_ok());
+        for (dir, uid) in [(false, 0), (true, 501)] {
+            assert!(check_base_directory(dir, uid, 0).is_err());
+        }
         assert!(check_directory(true, 0, 0o755, 0).is_ok());
         for (dir, uid, mode) in [
             (false, 0, 0o755),
@@ -99,6 +118,21 @@ mod tests {
         assert!(check_socket(true, 0, 0).is_ok());
         assert!(check_socket(false, 0, 0).is_err());
         assert!(check_socket(true, 501, 0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_setup_accepts_group_writable_system_runtime_directory() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let owner = fs::metadata(temp.path()).unwrap().uid();
+        // macOS 的 /var/run 是 root:daemon 0775，基础目录不能按“只有所有者可写”拒绝
+        let base = temp.path().join("run");
+        fs::create_dir(&base).unwrap();
+        fs::set_permissions(&base, std::os::unix::fs::PermissionsExt::from_mode(0o775)).unwrap();
+        prepare_socket(&base.join("dnsblackhole").join("service.sock"), owner).unwrap();
+        assert!(base.join("dnsblackhole").is_dir());
     }
 
     #[cfg(unix)]

@@ -214,6 +214,12 @@ pub struct MacosServiceStatus {
     pub expected_version: String,
     pub service_version: Option<String>,
     pub needs_repair: bool,
+    /// launchd 已把作业判为 spawn failed：通常是应用升级后 BTM 里记录的启动约束
+    /// （LWCR，按 helper 的 cdhash 固定）与当前 helper 不再匹配，就地 register 无法修复。
+    pub blocked_by_launchd: bool,
+    /// 本次调用注销并重新注册了后台服务：macOS 26 的注销会清掉用户在系统设置里的
+    /// 批准，前端需要引导用户重新授权。
+    pub approval_reset: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
