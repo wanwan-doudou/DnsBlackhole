@@ -14,7 +14,8 @@ export type ConfigValidationCode =
   | "cache_stale"
   | "cache_prefetch"
   | "watchdog_interval"
-  | "blocking_ttl";
+  | "blocking_ttl"
+  | "filter_proxy_url";
 
 export type ConfigValidationIssue = {
   fieldId: string;
@@ -48,6 +49,8 @@ export function getConfigValidationMessage(code: ConfigValidationCode): string {
       return t("自恢复检查间隔必须在 10–3600 秒之间");
     case "blocking_ttl":
       return t("拦截响应 TTL 必须在 0–604800 秒之间");
+    case "filter_proxy_url":
+      return t("自定义代理地址必须是有效的 HTTP、HTTPS 或 SOCKS5 地址");
   }
 }
 
@@ -98,6 +101,9 @@ export function validateConfigDraft(config: AppConfig): ConfigValidationIssue[] 
       issues.push({ fieldId: "monitoring_api_port", view: "settings", code: "monitoring_port_conflict" });
     }
   }
+  if (config.filter_proxy_mode === "custom" && !validateFilterProxyUrl(config.filter_proxy_url)) {
+    issues.push({ fieldId: "filter_proxy_url", view: "filtering", code: "filter_proxy_url" });
+  }
   return issues;
 }
 
@@ -129,6 +135,7 @@ export function mapBackendConfigError(message: string): { fieldId: string; view:
     [/自恢复检查间隔/, "runtime_watchdog_interval_seconds", "settings"],
     [/拦截响应 TTL/, "blocking_response_ttl", "dns"],
     [/DNS 重写/, "dns_rewrites", "filtering"],
+    [/过滤器下载代理/, "filter_proxy_url", "filtering"],
     [/过滤器/, "filters_body", "filtering"],
   ];
   const matched = mappings.find(([pattern]) => pattern.test(message));
@@ -137,4 +144,27 @@ export function mapBackendConfigError(message: string): { fieldId: string; view:
 
 function integerInRange(value: number, minimum: number, maximum: number): boolean {
   return Number.isInteger(value) && value >= minimum && value <= maximum;
+}
+
+function validateFilterProxyUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (!["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol)) {
+      return false;
+    }
+    if (!parsed.hostname) {
+      return false;
+    }
+    if (parsed.port) {
+      const port = Number(parsed.port);
+      if (!integerInRange(port, 1, 65_535)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }

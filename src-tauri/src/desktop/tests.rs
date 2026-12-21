@@ -36,6 +36,10 @@ fn parses_windows_system_proxy_settings() {
         Some("http://127.0.0.1:7898".into())
     );
     assert_eq!(
+        proxy_url_from_setting("socks=127.0.0.1:7897"),
+        Some("socks5h://127.0.0.1:7897".into())
+    );
+    assert_eq!(
         proxy_url_from_setting("127.0.0.1:7897"),
         Some("http://127.0.0.1:7897".into())
     );

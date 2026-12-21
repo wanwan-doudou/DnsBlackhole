@@ -5,7 +5,9 @@ import { Sidebar } from "./components/Sidebar";
 import { StickySaveBar } from "./components/StickySaveBar";
 import { SystemDnsDialog } from "./components/SystemDnsDialog";
 import { ToastStack } from "./components/ToastStack";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { WebAuthGate } from "./components/WebAuthGate";
+import { RELEASES_URL } from "./app-updater";
 import { useApp } from "./store/AppContext";
 import { OverviewView } from "./views/OverviewView";
 
@@ -22,7 +24,24 @@ const SettingsAboutView = lazy(() =>
 );
 
 export function App() {
-  const { activeView, isDesktop, webAuthState, toasts, dismissToast, confirmRequest, resolveConfirm } = useApp();
+  const {
+    activeView,
+    isDesktop,
+    appVersion,
+    webAuthState,
+    toasts,
+    dismissToast,
+    confirmRequest,
+    resolveConfirm,
+    availableUpdate,
+    updateDialogOpen,
+    updateProgress,
+    updateError,
+    dismissUpdateDialog,
+    skipAvailableUpdate,
+    installAvailableUpdate,
+    openReleasesPage,
+  } = useApp();
 
   // Web 管理后台未通过认证前不挂载任何受保护工作区、草稿或全局快捷键组件，防止注销/401 后页面残留。
   const webLocked = !isDesktop && (!webAuthState || !webAuthState.authenticated);
@@ -57,6 +76,18 @@ export function App() {
 
       <CommandPalette />
       <SystemDnsDialog />
+      <UpdateDialog
+        open={updateDialogOpen}
+        currentVersion={appVersion}
+        update={availableUpdate}
+        progress={updateProgress}
+        error={updateError}
+        manualUrl={RELEASES_URL}
+        onClose={dismissUpdateDialog}
+        onSkip={skipAvailableUpdate}
+        onInstall={installAvailableUpdate}
+        onOpenManual={() => void openReleasesPage()}
+      />
       <ConfirmDialog request={confirmRequest} onResolve={resolveConfirm} />
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </>

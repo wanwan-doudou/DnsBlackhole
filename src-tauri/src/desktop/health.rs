@@ -57,6 +57,7 @@ pub(super) fn start(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         loop {
+            let visible = tray::is_main_window_visible(&app);
             match read() {
                 Ok(h) => {
                     if let Err(e) = tray::update_runtime_status(
@@ -67,12 +68,19 @@ pub(super) fn start(app: &AppHandle) {
                     ) {
                         eprintln!("更新托盘失败：{e}");
                     }
-                    let _ = app.emit("protection-health-changed", &h);
+                    // 窗口隐藏在托盘时只刷新托盘菜单，不再向 WebView 广播事件唤醒渲染进程。
+                    if visible {
+                        let _ = app.emit("protection-health-changed", &h);
+                    }
                 }
                 Err(e) => eprintln!("同步保护健康状态失败：{e}"),
             }
-            if receive.recv_timeout(Duration::from_secs(15)) == Err(RecvTimeoutError::Disconnected)
-            {
+            let interval = if tray::is_main_window_visible(&app) {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(30)
+            };
+            if receive.recv_timeout(interval) == Err(RecvTimeoutError::Disconnected) {
                 break;
             }
         }

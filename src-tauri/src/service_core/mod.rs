@@ -551,6 +551,12 @@ impl AppState {
             .map(|stats| stats.clone())
             .unwrap_or_default();
         if config.statistics_enabled && include_log_stats {
+            if force_log_stats
+                && let Ok(server) = self.server.lock()
+                && let Some(server) = server.as_ref()
+            {
+                let _ = server.flush_persisted();
+            }
             let log_stats_started = Instant::now();
             let statistics_hours =
                 resolve_statistics_hours(statistics_hours, config.statistics_retention_hours);

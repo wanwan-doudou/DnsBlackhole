@@ -1,10 +1,10 @@
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     io,
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -43,7 +43,6 @@ use super::{
     upstream_routes::{RouteUpstreamPool, UpstreamRoutes},
 };
 
-const WORKER_RECV_TIMEOUT: Duration = Duration::from_millis(200);
 const OPTIMISTIC_REFRESH_MAX_QUEUE_WAIT: Duration = Duration::from_secs(2);
 const FORWARD_QUERY_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
 // Windows 刚连上或自动恢复 Wi-Fi 时，路由表和既有 UDP socket 可能暂时不可用。
@@ -261,16 +260,90 @@ fn new_pending_query() -> PendingQuery {
     })
 }
 
+pub(crate) enum WorkQueuePushError {
+    Full,
+    Closed,
+}
+
+struct DnsWorkQueueState {
+    items: VecDeque<DnsWorkItem>,
+    closed: bool,
+}
+
+/// 所有 DNS worker 共享的有界工作队列。
+///
+/// 由空闲 worker 主动争抢任务，避免按 worker 轮询私有通道时，
+/// 单个慢上游查询把同一队列里的缓存命中和本地拦截拖成数秒队头阻塞；
+/// 停服时通过 `close()` 广播唤醒，空闲 worker 也不必定时醒来轮询退出标记。
+pub(crate) struct DnsWorkQueue {
+    state: Mutex<DnsWorkQueueState>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl DnsWorkQueue {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            state: Mutex::new(DnsWorkQueueState {
+                items: VecDeque::with_capacity(capacity.min(256)),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            capacity,
+        }
+    }
+
+    pub(crate) fn try_push(&self, item: DnsWorkItem) -> Result<(), WorkQueuePushError> {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(WorkQueuePushError::Closed);
+        };
+        if state.closed {
+            return Err(WorkQueuePushError::Closed);
+        }
+        if state.items.len() >= self.capacity {
+            return Err(WorkQueuePushError::Full);
+        }
+        state.items.push_back(item);
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn pop(&self) -> Option<DnsWorkItem> {
+        let Ok(mut state) = self.state.lock() else {
+            return None;
+        };
+        loop {
+            if let Some(item) = state.items.pop_front() {
+                return Some(item);
+            }
+            if state.closed {
+                return None;
+            }
+            let Ok(next_state) = self.ready.wait(state) else {
+                return None;
+            };
+            state = next_state;
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+        }
+        self.ready.notify_all();
+    }
+}
+
 pub(crate) fn dns_worker_loop(
-    receiver: mpsc::Receiver<DnsWorkItem>,
+    queue: Arc<DnsWorkQueue>,
     context: Arc<DnsWorkerContext>,
     stop: Arc<AtomicBool>,
 ) {
-    while !stop.load(Ordering::Relaxed) {
-        let work_item = match receiver.recv_timeout(WORKER_RECV_TIMEOUT) {
-            Ok(work_item) => work_item,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    while !stop.load(Ordering::Acquire) {
+        let Some(work_item) = queue.pop() else {
+            break;
         };
 
         handle_dns_query(&context, work_item);

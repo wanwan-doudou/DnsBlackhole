@@ -1,49 +1,76 @@
 use super::*;
 
 impl Database {
+    #[cfg(test)]
     pub fn insert_query_events(&self, entries: &[QueryPersistenceEntry]) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
         }
 
         let timestamp = unix_now();
-        let hourly_stats = aggregate_hourly_stats(entries, timestamp);
+        let mut stats = PendingStatisticsBatch::default();
+        stats.accumulate(entries, timestamp);
+        self.insert_query_batch(entries, Some(&mut stats), timestamp)
+    }
+
+    /// 按需写入查询日志批次和/或跨批合并后的统计增量。
+    /// 调用方可将日志落盘与统计落盘拆成不同节奏，显著降低统计表和二级索引的写放大。
+    pub(crate) fn insert_query_batch(
+        &self,
+        log_entries: &[QueryPersistenceEntry],
+        stats: Option<&mut PendingStatisticsBatch>,
+        timestamp: u64,
+    ) -> Result<(), String> {
+        let has_logs = log_entries.iter().any(|entry| entry.persist_log);
+        let has_stats = stats.as_ref().is_some_and(|batch| !batch.is_empty());
+        if !has_logs && !has_stats {
+            return Ok(());
+        }
+
         let mut conn = self.lock()?;
         let tx = conn
             .transaction()
             .map_err(|e| format!("创建查询数据批量写入事务失败：{e}"))?;
         {
-            let mut insert_stmt = tx
-                .prepare(INSERT_QUERY_LOG_SQL)
-                .map_err(|e| format!("准备批量写入查询日志失败：{e}"))?;
-            for entry in entries.iter().filter(|entry| entry.persist_log) {
-                execute_query_log_insert(
-                    &mut insert_stmt,
-                    &entry.entry,
-                    entry.anonymize_client_ip,
-                    timestamp,
-                )?;
+            if has_logs {
+                let mut insert_stmt = tx
+                    .prepare(INSERT_QUERY_LOG_SQL)
+                    .map_err(|e| format!("准备批量写入查询日志失败：{e}"))?;
+                for entry in log_entries.iter().filter(|entry| entry.persist_log) {
+                    execute_query_log_insert(
+                        &mut insert_stmt,
+                        &entry.entry,
+                        entry.anonymize_client_ip,
+                        timestamp,
+                    )?;
+                }
             }
 
-            let mut statistics_stmt = tx
-                .prepare(UPSERT_HOURLY_STAT_SQL)
-                .map_err(|e| format!("准备批量写入小时统计失败：{e}"))?;
-            let mut lifetime_statistics_stmt =
-                (self.statistics_retention_hours.load(Ordering::Relaxed) == 0)
-                    .then(|| {
-                        tx.prepare(UPSERT_LIFETIME_STAT_SQL)
-                            .map_err(|e| format!("准备批量写入永久统计失败：{e}"))
-                    })
-                    .transpose()?;
-            for (key, delta) in hourly_stats {
-                execute_hourly_stat_upsert(&mut statistics_stmt, &key, &delta)?;
-                if let Some(statement) = lifetime_statistics_stmt.as_mut() {
-                    execute_lifetime_stat_upsert(statement, &key, &delta, timestamp)?;
+            if let Some(stats_batch) = stats.as_ref().filter(|batch| !batch.is_empty()) {
+                let mut statistics_stmt = tx
+                    .prepare(UPSERT_HOURLY_STAT_SQL)
+                    .map_err(|e| format!("准备批量写入小时统计失败：{e}"))?;
+                let mut lifetime_statistics_stmt =
+                    (self.statistics_retention_hours.load(Ordering::Relaxed) == 0)
+                        .then(|| {
+                            tx.prepare(UPSERT_LIFETIME_STAT_SQL)
+                                .map_err(|e| format!("准备批量写入永久统计失败：{e}"))
+                        })
+                        .transpose()?;
+                let observed_at = stats_batch.observed_at.max(timestamp);
+                for (key, delta) in &stats_batch.deltas {
+                    execute_hourly_stat_upsert(&mut statistics_stmt, key, delta)?;
+                    if let Some(statement) = lifetime_statistics_stmt.as_mut() {
+                        execute_lifetime_stat_upsert(statement, key, delta, observed_at)?;
+                    }
                 }
             }
         }
         tx.commit()
             .map_err(|e| format!("提交查询数据批量写入失败：{e}"))?;
+        if let Some(stats_batch) = stats {
+            stats_batch.clear();
+        }
         self.maintain_wal_if_due(&conn);
         Ok(())
     }

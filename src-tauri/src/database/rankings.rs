@@ -4,24 +4,42 @@ use rusqlite::{Connection, params};
 
 use crate::dns::{TrafficBucket, UpstreamLatencyStat, UpstreamRequestStat};
 
-use super::{DomainRankings, TRAFFIC_RETENTION_HOURS, read_u64, u64_to_db_i64, unix_now};
+use super::{
+    ClientStatsResult, DomainStatsResult, TRAFFIC_RETENTION_HOURS, read_u64, u64_to_db_i64,
+    unix_now,
+};
 
 type ClientRankings = (HashMap<String, u64>, HashMap<String, u64>);
+type DomainCountRankings = (HashMap<String, u64>, HashMap<String, u64>);
 
-pub(super) fn grouped_domain_counts(
+pub(super) fn grouped_domain_stats(
     conn: &Connection,
     since_hour: u64,
-) -> Result<DomainRankings, String> {
+) -> Result<DomainStatsResult, String> {
     if since_hour == 0 {
-        return grouped_lifetime_domain_counts(conn);
+        let (query_counts, blocked_counts) = grouped_lifetime_domain_counts(conn)?;
+        let traffic_counts = lifetime_traffic_rank(conn, "domain", "域名流量排行")?;
+        return Ok((query_counts, blocked_counts, traffic_counts));
     }
     let since = u64_to_db_i64(since_hour, "域名统计起始小时")?;
+    // domain 维度占 statistics_hourly 95% 以上行，用 `+dimension = 'domain'` 让 SQLite
+    // 沿 WITHOUT ROWID 聚簇主键 (hour, dimension, value) 顺序扫描，免去数十万次二级索引回表，
+    // 并把查询、拦截与流量三份排行合并到同一份物化聚合中一次完成。
     let mut stmt = conn
         .prepare(
             "WITH aggregated AS MATERIALIZED (
-                 SELECT value, SUM(queries) AS queries, SUM(blocked) AS blocked
+                 SELECT
+                     value,
+                     SUM(queries) AS queries,
+                     SUM(blocked) AS blocked,
+                     SUM(
+                         client_bytes_in
+                         + client_bytes_out
+                         + upstream_bytes_out
+                         + upstream_bytes_in
+                     ) AS bytes
                  FROM statistics_hourly
-                 WHERE dimension = 'domain' AND hour >= ?1
+                 WHERE hour >= ?1 AND +dimension = 'domain'
                  GROUP BY value
              ),
              query_rank AS (
@@ -37,10 +55,19 @@ pub(super) fn grouped_domain_counts(
                  WHERE blocked > 0
                  ORDER BY blocked DESC, value ASC
                  LIMIT 200
+             ),
+             traffic_rank AS (
+                 SELECT 2 AS ranking, value, bytes AS count
+                 FROM aggregated
+                 WHERE bytes > 0
+                 ORDER BY bytes DESC, value ASC
+                 LIMIT 200
              )
              SELECT * FROM query_rank
              UNION ALL
-             SELECT * FROM blocked_rank",
+             SELECT * FROM blocked_rank
+             UNION ALL
+             SELECT * FROM traffic_rank",
         )
         .map_err(|e| format!("准备域名排行查询失败：{e}"))?;
     let rows = stmt
@@ -55,6 +82,7 @@ pub(super) fn grouped_domain_counts(
 
     let mut query_counts = HashMap::new();
     let mut blocked_counts = HashMap::new();
+    let mut traffic_counts = HashMap::new();
     for row in rows {
         let (ranking, domain, count) = row.map_err(|e| format!("解析域名排行失败：{e}"))?;
         match ranking {
@@ -64,13 +92,18 @@ pub(super) fn grouped_domain_counts(
             1 => {
                 blocked_counts.insert(domain, count);
             }
+            2 => {
+                if !domain.is_empty() {
+                    traffic_counts.insert(domain, count);
+                }
+            }
             _ => return Err("域名排行类型无效".into()),
         }
     }
-    Ok((query_counts, blocked_counts))
+    Ok((query_counts, blocked_counts, traffic_counts))
 }
 
-fn grouped_lifetime_domain_counts(conn: &Connection) -> Result<DomainRankings, String> {
+fn grouped_lifetime_domain_counts(conn: &Connection) -> Result<DomainCountRankings, String> {
     let mut stmt = conn
         .prepare(
             "SELECT 0 AS ranking, value, queries AS count
@@ -119,7 +152,10 @@ fn grouped_lifetime_domain_counts(conn: &Connection) -> Result<DomainRankings, S
     Ok((query_counts, blocked_counts))
 }
 
-pub(super) fn client_counts(conn: &Connection, since_hour: u64) -> Result<ClientRankings, String> {
+pub(super) fn grouped_client_stats(
+    conn: &Connection,
+    since_hour: u64,
+) -> Result<ClientStatsResult, String> {
     if since_hour == 0 {
         let mut stmt = conn
             .prepare(
@@ -139,31 +175,80 @@ pub(super) fn client_counts(conn: &Connection, since_hour: u64) -> Result<Client
                 ))
             })
             .map_err(|e| format!("读取永久客户端排行失败：{e}"))?;
-        return collect_client_counts(rows, "永久客户端排行");
+        let (requests, blocked) = collect_client_counts(rows, "永久客户端排行")?;
+        let traffic = lifetime_traffic_rank(conn, "client", "客户端流量排行")?;
+        return Ok((requests, blocked, traffic));
     }
     let since = u64_to_db_i64(since_hour, "客户端统计起始小时")?;
     let mut stmt = conn
         .prepare(
-            "SELECT value, SUM(queries) AS queries, SUM(blocked) AS blocked
-             FROM statistics_hourly
-             WHERE dimension = 'client' AND hour >= ?1
-             GROUP BY value
-             HAVING SUM(queries) > 0
-             ORDER BY SUM(queries) DESC, value ASC
-             LIMIT 200",
+            "WITH aggregated AS MATERIALIZED (
+                 SELECT
+                     value,
+                     SUM(queries) AS queries,
+                     SUM(blocked) AS blocked,
+                     SUM(
+                         client_bytes_in
+                         + client_bytes_out
+                         + upstream_bytes_out
+                         + upstream_bytes_in
+                     ) AS bytes
+                 FROM statistics_hourly
+                 WHERE dimension = 'client' AND hour >= ?1
+                 GROUP BY value
+             ),
+             count_rank AS (
+                 SELECT 0 AS ranking, value, queries, blocked
+                 FROM aggregated
+                 WHERE queries > 0
+                 ORDER BY queries DESC, value ASC
+                 LIMIT 200
+             ),
+             traffic_rank AS (
+                 SELECT 1 AS ranking, value, bytes AS queries, 0 AS blocked
+                 FROM aggregated
+                 WHERE bytes > 0
+                 ORDER BY bytes DESC, value ASC
+                 LIMIT 200
+             )
+             SELECT * FROM count_rank
+             UNION ALL
+             SELECT * FROM traffic_rank",
         )
         .map_err(|e| format!("准备客户端排行查询失败：{e}"))?;
     let rows = stmt
         .query_map(params![since], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                read_u64(row, 1)?,
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
                 read_u64(row, 2)?,
+                read_u64(row, 3)?,
             ))
         })
         .map_err(|e| format!("读取客户端排行失败：{e}"))?;
 
-    collect_client_counts(rows, "客户端排行")
+    let mut requests = HashMap::new();
+    let mut blocked = HashMap::new();
+    let mut traffic = HashMap::new();
+    for row in rows {
+        let (ranking, client, first_val, second_val) =
+            row.map_err(|e| format!("解析客户端排行失败：{e}"))?;
+        match ranking {
+            0 => {
+                requests.insert(client.clone(), first_val);
+                if second_val > 0 {
+                    blocked.insert(client, second_val);
+                }
+            }
+            1 => {
+                if !client.is_empty() {
+                    traffic.insert(client, first_val);
+                }
+            }
+            _ => return Err("客户端排行类型无效".into()),
+        }
+    }
+    Ok((requests, blocked, traffic))
 }
 
 fn collect_client_counts<T>(rows: T, label: &str) -> Result<ClientRankings, String>
@@ -401,53 +486,29 @@ pub(super) fn upstream_avg_latency(
     Ok(stats)
 }
 
-/// 按维度取流量排行。排的是实际搬运的报文字节，
+/// 按维度取永久流量排行。排的是实际搬运的报文字节，
 /// 不含 `cache_saved_bytes`——那是没有发生的流量，混进来会让排名失真。
-fn traffic_rank(
+fn lifetime_traffic_rank(
     conn: &Connection,
     dimension: &'static str,
-    since_hour: u64,
     label: &str,
 ) -> Result<HashMap<String, u64>, String> {
     let bytes = "client_bytes_in + client_bytes_out + upstream_bytes_out + upstream_bytes_in";
-    let (sql, since) = if since_hour == 0 {
-        (
-            format!(
-                "SELECT value, ({bytes}) AS bytes
-                 FROM dashboard_summary_stats
-                 WHERE scope = 'all' AND dimension = ?1 AND ({bytes}) > 0
-                 ORDER BY bytes DESC, value ASC
-                 LIMIT 200"
-            ),
-            None,
-        )
-    } else {
-        (
-            format!(
-                "SELECT value, SUM({bytes}) AS bytes
-                 FROM statistics_hourly
-                 WHERE dimension = ?1 AND hour >= ?2
-                 GROUP BY value
-                 HAVING SUM({bytes}) > 0
-                 ORDER BY bytes DESC, value ASC
-                 LIMIT 200"
-            ),
-            Some(u64_to_db_i64(since_hour, label)?),
-        )
-    };
+    let sql = format!(
+        "SELECT value, ({bytes}) AS bytes
+         FROM dashboard_summary_stats
+         WHERE scope = 'all' AND dimension = ?1 AND ({bytes}) > 0
+         ORDER BY bytes DESC, value ASC
+         LIMIT 200"
+    );
 
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("准备{label}查询失败：{e}"))?;
     let mut ranking = HashMap::new();
-    let mut rows = match since {
-        Some(since) => stmt
-            .query(params![dimension, since])
-            .map_err(|e| format!("读取{label}失败：{e}"))?,
-        None => stmt
-            .query(params![dimension])
-            .map_err(|e| format!("读取{label}失败：{e}"))?,
-    };
+    let mut rows = stmt
+        .query(params![dimension])
+        .map_err(|e| format!("读取{label}失败：{e}"))?;
     while let Some(row) = rows.next().map_err(|e| format!("读取{label}失败：{e}"))? {
         let value: String = row.get(0).map_err(|e| format!("解析{label}失败：{e}"))?;
         if value.is_empty() {
@@ -459,20 +520,6 @@ fn traffic_rank(
         );
     }
     Ok(ranking)
-}
-
-pub(super) fn domain_traffic_counts(
-    conn: &Connection,
-    since_hour: u64,
-) -> Result<HashMap<String, u64>, String> {
-    traffic_rank(conn, "domain", since_hour, "域名流量排行")
-}
-
-pub(super) fn client_traffic_counts(
-    conn: &Connection,
-    since_hour: u64,
-) -> Result<HashMap<String, u64>, String> {
-    traffic_rank(conn, "client", since_hour, "客户端流量排行")
 }
 
 #[derive(Debug, Default)]

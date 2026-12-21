@@ -33,7 +33,11 @@ impl Database {
         } else {
             unix_now().saturating_sub(u64::from(retention_hours) * 3600) / 3600
         };
-        if let Some(path) = self.read_path.as_ref() {
+        // 全部历史模式走 `dashboard_summary_stats` 预汇总，单连接十毫秒内即可完成，
+        // 避免为此反复打开 4 条只读连接并派生 4 个线程。
+        if since_hour > 0
+            && let Some(path) = self.read_path.as_ref()
+        {
             let _read_guard = self
                 .read_gate
                 .read()
@@ -50,8 +54,8 @@ impl Database {
 
 fn log_stats_with_connection(conn: &Connection, since_hour: u64) -> Result<LogStats, String> {
     let totals = total_log_counts(conn, since_hour)?;
-    let (query_domains, blocked_domains) = grouped_domain_counts(conn, since_hour)?;
-    let (client_requests, client_blocked) = client_counts(conn, since_hour)?;
+    let (query_domains, blocked_domains, domain_traffic) = grouped_domain_stats(conn, since_hour)?;
+    let (client_requests, client_blocked, client_traffic) = grouped_client_stats(conn, since_hour)?;
     Ok(LogStats {
         queries: totals.queries,
         blocked: totals.blocked,
@@ -64,8 +68,8 @@ fn log_stats_with_connection(conn: &Connection, since_hour: u64) -> Result<LogSt
         blocklist_hits: blocklist_hit_counts(conn, since_hour)?,
         traffic: traffic_buckets(conn)?,
         traffic_totals: totals.traffic,
-        domain_traffic: domain_traffic_counts(conn, since_hour)?,
-        client_traffic: client_traffic_counts(conn, since_hour)?,
+        domain_traffic,
+        client_traffic,
         upstream_requests: upstream_request_counts(conn, since_hour)?,
         upstream_avg_latency: upstream_avg_latency(conn, since_hour)?,
         dashboard_started_at: totals.started_at,
@@ -96,23 +100,19 @@ fn parallel_log_stats(
             let conn = domains_conn
                 .lock()
                 .map_err(|_| "数据库域名排行连接已损坏".to_string())?;
-            let (query_domains, blocked_domains) = grouped_domain_counts(&conn, since_hour)?;
-            Ok::<_, String>((
-                query_domains,
-                blocked_domains,
-                domain_traffic_counts(&conn, since_hour)?,
-            ))
+            grouped_domain_stats(&conn, since_hour)
         });
         let clients = scope.spawn(move || {
             let conn = clients_conn
                 .lock()
                 .map_err(|_| "数据库客户端排行连接已损坏".to_string())?;
-            let (client_requests, client_blocked) = client_counts(&conn, since_hour)?;
+            let (client_requests, client_blocked, client_traffic) =
+                grouped_client_stats(&conn, since_hour)?;
             Ok::<_, String>((
                 client_requests,
                 client_blocked,
                 blocklist_hit_counts(&conn, since_hour)?,
-                client_traffic_counts(&conn, since_hour)?,
+                client_traffic,
             ))
         });
         let upstreams = scope.spawn(move || {
@@ -218,17 +218,19 @@ fn total_log_counts(conn: &Connection, since_hour: u64) -> Result<DashboardTotal
     .map_err(|e| format!("读取仪表盘累计统计失败：{e}"))
 }
 
-pub(super) fn aggregate_hourly_stats(
+pub(super) fn accumulate_hourly_stats(
+    stats: &mut HashMap<HourlyStatKey, StatDelta>,
     entries: &[QueryPersistenceEntry],
     timestamp: u64,
-) -> HashMap<HourlyStatKey, StatDelta> {
+) -> bool {
     let hour = timestamp / 3600;
-    let mut stats = HashMap::new();
+    let mut had_any = false;
     for persisted in entries.iter().filter(|entry| entry.persist_statistics) {
+        had_any = true;
         let entry = &persisted.entry;
         let traffic = entry.traffic;
         add_stat_delta(
-            &mut stats,
+            stats,
             HourlyStatKey {
                 hour,
                 dimension: "total",
@@ -248,7 +250,7 @@ pub(super) fn aggregate_hourly_stats(
             continue;
         }
         add_stat_delta(
-            &mut stats,
+            stats,
             HourlyStatKey {
                 hour,
                 dimension: "domain",
@@ -266,7 +268,7 @@ pub(super) fn aggregate_hourly_stats(
             && !client_ip.is_empty()
         {
             add_stat_delta(
-                &mut stats,
+                stats,
                 HourlyStatKey {
                     hour,
                     dimension: "client",
@@ -285,7 +287,7 @@ pub(super) fn aggregate_hourly_stats(
             && let Some(upstream_server) = entry.upstream_server.as_deref()
         {
             add_stat_delta(
-                &mut stats,
+                stats,
                 HourlyStatKey {
                     hour,
                     dimension: "upstream",
@@ -307,7 +309,7 @@ pub(super) fn aggregate_hourly_stats(
                 .filter(|source| !source.is_empty())
                 .unwrap_or("未知来源");
             add_stat_delta(
-                &mut stats,
+                stats,
                 HourlyStatKey {
                     hour,
                     dimension: "blocklist",
@@ -320,7 +322,7 @@ pub(super) fn aggregate_hourly_stats(
             );
         }
     }
-    stats
+    had_any
 }
 
 fn add_stat_delta(

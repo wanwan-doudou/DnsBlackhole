@@ -39,6 +39,9 @@ use super::{
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 const UPSTREAM_FAILURE_BACKOFF_SECONDS: u64 = 30;
+/// 连续失败达到阈值后才将上游置为退避，避免单个失效域名的权威超时
+/// 在并行模式下把所有健康上游一并熔断 30 秒。
+const UPSTREAM_FAILURE_THRESHOLD: usize = 3;
 /// 地址解析失败后重新解析的最短间隔。解析很廉价，可以频繁重试。
 const UPSTREAM_RESOLUTION_RETRY_INTERVAL_SECONDS: u64 = 1;
 /// 全部上游都在退避时，整体放行一个半开探测的最短间隔。探测必须等满超时才知道
@@ -76,6 +79,7 @@ pub(crate) struct RuntimeUpstream {
     server: UpstreamServer,
     label: String,
     unhealthy_until: Arc<AtomicU64>,
+    consecutive_failures: Arc<AtomicUsize>,
     bootstrap_servers: Arc<Vec<SocketAddr>>,
     resolution_retry_at: Arc<AtomicU64>,
     udp_state: Arc<Mutex<Option<UdpRuntimeState>>>,
@@ -254,6 +258,7 @@ impl RuntimeUpstream {
             server,
             label,
             unhealthy_until: Arc::new(AtomicU64::new(0)),
+            consecutive_failures: Arc::new(AtomicUsize::new(0)),
             bootstrap_servers: Arc::new(bootstrap_servers.to_vec()),
             resolution_retry_at: Arc::new(AtomicU64::new(resolution_retry_at)),
             udp_state: Arc::new(Mutex::new(initial_udp_state)),
@@ -343,7 +348,10 @@ fn build_doh_client_with_resolver(
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| "DoH 地址缺少有效端口".to_string())?;
+    // DoH 上游必须直连，严禁自动继承系统/环境变量代理（如 Clash 127.0.0.1:7897），
+    // 否则本机 DNS 流量会误入代理甚至形成解析回环。
     let mut builder = reqwest::blocking::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(UPSTREAM_TIMEOUT)
         .connect_timeout(UPSTREAM_TIMEOUT)
@@ -1282,11 +1290,11 @@ fn forward_to_upstream(
             // 响应无效或 DNSSEC 失败时这些字节同样已经过网，先计入再判断。
             traffic.record_received(response.len());
             if let Err(error) = validate_response_for_query(query, &response) {
-                mark_upstream_unhealthy(upstream);
+                record_upstream_failure(upstream, false);
                 return Err(format!("上游 {} 响应无效：{error}", upstream.label));
             }
             if upstream.dnssec_enabled && response.get(3).is_some_and(|flags| flags & 0x0f == 2) {
-                mark_upstream_unhealthy(upstream);
+                record_upstream_failure(upstream, false);
                 return Err(format!(
                     "上游 {} 的 DNSSEC 验证失败（SERVFAIL）",
                     upstream.label
@@ -1296,8 +1304,7 @@ fn forward_to_upstream(
             response
         }
         Err(error) => {
-            invalidate_resolved_endpoint(upstream);
-            mark_upstream_unhealthy(upstream);
+            record_upstream_failure(upstream, is_upstream_timeout_error(&error));
             return Err(error);
         }
     };
@@ -1313,7 +1320,8 @@ pub(crate) fn is_upstream_temporarily_unhealthy(upstream: &RuntimeUpstream, now:
 }
 
 pub(crate) fn mark_upstream_available(upstream: &RuntimeUpstream) {
-    upstream.unhealthy_until.store(0, Ordering::Relaxed);
+    upstream.consecutive_failures.store(0, Ordering::Release);
+    upstream.unhealthy_until.store(0, Ordering::Release);
     reset_half_open_probe();
 }
 
@@ -1322,6 +1330,30 @@ pub(crate) fn mark_upstream_unhealthy(upstream: &RuntimeUpstream) {
         current_second().saturating_add(UPSTREAM_FAILURE_BACKOFF_SECONDS),
         Ordering::Relaxed,
     );
+}
+
+fn record_upstream_failure(upstream: &RuntimeUpstream, is_timeout: bool) {
+    let now = current_second();
+    let already_unhealthy = is_upstream_temporarily_unhealthy(upstream, now);
+    let failures = upstream
+        .consecutive_failures
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    if already_unhealthy || failures >= UPSTREAM_FAILURE_THRESHOLD {
+        invalidate_resolved_endpoint(upstream);
+        mark_upstream_unhealthy(upstream);
+    } else if !is_timeout {
+        // 单次读超时常见于目标域名的权威服务器无响应，不应销毁 DoH 连接池；
+        // 非超时的连接/TLS 故障则重置句柄以便下次建连，但暂不拉黑上游 30 秒。
+        invalidate_resolved_endpoint(upstream);
+    }
+}
+
+fn is_upstream_timeout_error(error: &str) -> bool {
+    error.contains("超时")
+        || error.contains("timed out")
+        || error.contains("TimedOut")
+        || error.contains("(os error 10060)")
 }
 
 fn format_upstream(upstream: &RuntimeUpstream) -> String {
@@ -1528,7 +1560,13 @@ fn forward_doh(
         .header("content-type", "application/dns-message")
         .body(request_body)
         .send()
-        .map_err(|e| format!("请求 DoH 上游失败：{e}"))?
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("请求 DoH 上游超时：{e}")
+            } else {
+                format!("请求 DoH 上游失败：{e}")
+            }
+        })?
         .error_for_status()
         .map_err(|e| format!("DoH 上游返回错误：{e}"))?;
 
@@ -2313,5 +2351,47 @@ mod tests {
         parallel_received_at.expect("第二个上游应在第一个上游响应前收到同批请求");
 
         assert_eq!(response.upstream, fast_label);
+    }
+
+    #[test]
+    fn single_timeout_does_not_open_circuit_or_drop_doh_client() {
+        let upstream = RuntimeUpstream::new(
+            UpstreamServer::Doh("https://127.0.0.1/dns-query".into()),
+            &[],
+        );
+        assert!(upstream.doh_client.lock().unwrap().is_some());
+
+        record_upstream_failure(&upstream, true);
+        assert!(
+            !is_upstream_temporarily_unhealthy(&upstream, current_second()),
+            "单次超时不应直接熔断上游"
+        );
+        assert!(
+            upstream.doh_client.lock().unwrap().is_some(),
+            "单次超时不应销毁 DoH 客户端连接池"
+        );
+
+        record_upstream_failure(&upstream, true);
+        assert!(
+            !is_upstream_temporarily_unhealthy(&upstream, current_second()),
+            "未达连续失败阈值前不应熔断"
+        );
+
+        record_upstream_failure(&upstream, true);
+        assert!(
+            is_upstream_temporarily_unhealthy(&upstream, current_second()),
+            "连续失败达到阈值后应触发熔断退避"
+        );
+        assert!(
+            upstream.doh_client.lock().unwrap().is_none(),
+            "触发熔断后应重置失效的 DoH 客户端"
+        );
+
+        mark_upstream_available(&upstream);
+        assert_eq!(upstream.consecutive_failures.load(Ordering::Acquire), 0);
+        assert!(!is_upstream_temporarily_unhealthy(
+            &upstream,
+            current_second()
+        ));
     }
 }

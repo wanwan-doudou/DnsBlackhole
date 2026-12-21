@@ -191,4 +191,77 @@ describe("桌面平台 React UI 核心交互集成测试", () => {
     fireEvent.click(screen.getByRole("button", { name: "DNS 引擎" }));
     expect(((await screen.findByLabelText("监听端口")) as HTMLInputElement).value).toBe("5353");
   });
+
+  it("黑名单订阅页支持直接切换下载代理模式并配置 SOCKS5 地址", async () => {
+    render(
+      <AppProvider>
+        <App />
+      </AppProvider>,
+    );
+
+    await screen.findByText("守护概览");
+
+    fireEvent.click(screen.getByRole("button", { name: "过滤与重写" }));
+    const proxySelect = await screen.findByRole("button", { name: "订阅下载代理" });
+
+    // 切换到“直接连接”
+    fireEvent.click(proxySelect);
+    fireEvent.click(await screen.findByRole("option", { name: "直接连接" }));
+    expect(await screen.findByText("所有远程清单均直接连接下载，不经过代理")).toBeTruthy();
+
+    // 切换到“自定义代理”并输入 SOCKS5H 地址
+    fireEvent.click(proxySelect);
+    fireEvent.click(await screen.findByRole("option", { name: "自定义代理" }));
+    const urlInput = (await screen.findByLabelText("自定义代理地址")) as HTMLInputElement;
+    fireEvent.change(urlInput, { target: { value: "socks5h://127.0.0.1:7897" } });
+    expect(urlInput.value).toBe("socks5h://127.0.0.1:7897");
+    expect(await screen.findByRole("region", { name: "未保存的配置更改" })).toBeTruthy();
+  });
+
+  it("启动自动检查发现新版本时全局弹窗，支持稍后保留角标与跳过此版本", async () => {
+    const previousHref = window.location.href;
+    window.history.replaceState({}, "", "/?preview=windows&previewUpdate=1");
+    try {
+      render(
+        <AppProvider>
+          <App />
+        </AppProvider>,
+      );
+
+      // 自动检查触发全局更新弹窗，展示新版本号和结构化更新说明
+      const dialog = await screen.findByRole("dialog", { name: /发现新版本/ });
+      expect(dialog.textContent).toContain("v0.4.0");
+      expect(dialog.textContent).toContain("新增功能");
+
+      // 点击“稍后”关闭弹窗，但侧栏“设置与关于”保留“新”角标
+      fireEvent.click(screen.getByRole("button", { name: "稍后" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: /发现新版本/ })).toBeNull();
+      });
+      const settingsNav = screen.getByRole("button", { name: /设置与关于/ });
+      expect(settingsNav.textContent).toContain("新");
+
+      // 进入“设置与关于 -> 关于与更新”，可重新打开更新弹窗并点击“跳过此版本”
+      fireEvent.click(settingsNav);
+      fireEvent.click(await screen.findByRole("tab", { name: /关于与更新/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /立即查看并更新/ }));
+      expect(await screen.findByRole("dialog", { name: /发现新版本/ })).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "跳过此版本" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: /发现新版本/ })).toBeNull();
+      });
+      expect(screen.getByRole("button", { name: /设置与关于/ }).textContent).not.toContain("新");
+      expect(await screen.findByText("已跳过版本 v0.4.0")).toBeTruthy();
+
+      // 点击“恢复提醒”清除已跳过版本
+      fireEvent.click(screen.getByRole("button", { name: "恢复提醒" }));
+      await waitFor(() => {
+        expect(screen.queryByText("已跳过版本 v0.4.0")).toBeNull();
+      });
+      expect(screen.getByRole("button", { name: /设置与关于/ }).textContent).toContain("新");
+    } finally {
+      window.history.replaceState({}, "", previousHref);
+    }
+  });
 });

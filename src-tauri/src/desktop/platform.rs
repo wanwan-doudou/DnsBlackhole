@@ -51,7 +51,7 @@ pub(super) fn proxy_url_from_setting(setting: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let candidate = if trimmed.contains('=') {
+    let (default_scheme, candidate) = if trimmed.contains('=') {
         let entries = trimmed
             .split(';')
             .filter_map(|entry| entry.split_once('='))
@@ -61,9 +61,15 @@ pub(super) fn proxy_url_from_setting(setting: &str) -> Option<String> {
             .iter()
             .find(|(scheme, _)| scheme == "https")
             .or_else(|| entries.iter().find(|(scheme, _)| scheme == "http"))
-            .map(|(_, value)| *value)?
+            .map(|(_, value)| ("http", *value))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|(scheme, _)| scheme == "socks")
+                    .map(|(_, value)| ("socks5h", *value))
+            })?
     } else {
-        trimmed
+        ("http", trimmed)
     };
     if candidate.is_empty() {
         return None;
@@ -71,7 +77,7 @@ pub(super) fn proxy_url_from_setting(setting: &str) -> Option<String> {
     Some(if candidate.contains("://") {
         candidate.to_string()
     } else {
-        format!("http://{candidate}")
+        format!("{default_scheme}://{candidate}")
     })
 }
 

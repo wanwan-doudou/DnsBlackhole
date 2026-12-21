@@ -10,6 +10,26 @@ import {
 } from "react";
 import { emit, listen } from "@tauri-apps/api/event";
 import {
+  AUTO_UPDATE_POLL_TICK_MS,
+  AUTO_UPDATE_STARTUP_DELAY_MS,
+  IDLE_UPDATE_PROGRESS,
+  RELEASES_URL,
+  UPDATE_CHECK_TIMEOUT_MS,
+  accumulateDownloadProgress,
+  createPreviewUpdateHandle,
+  getAutoCheckUpdatePreference,
+  getLastUpdateCheckAt,
+  getSkippedUpdateVersion,
+  isPreviewUpdateDemoEnabled,
+  setAutoCheckUpdatePreference,
+  setLastUpdateCheckAt,
+  setSkippedUpdateVersion,
+  shouldAutoOpenUpdateDialog,
+  shouldRunAutoUpdateCheck,
+  type AppUpdateHandle,
+  type UpdateDownloadProgress,
+} from "../app-updater";
+import {
   clearDnsCache,
   detectSystemProxy,
   getConfig,
@@ -113,6 +133,7 @@ type AppContextValue = {
 
   // 平台、认证与环境
   isDesktop: boolean;
+  windowVisible: boolean;
   platform: PlatformInfo | null;
   appVersion: string;
   webAuthState: WebAuthState | null;
@@ -176,8 +197,24 @@ type AppContextValue = {
   resolveConfirm: (accepted: boolean) => void;
   systemDnsFallbackOpen: boolean;
   setSystemDnsFallbackOpen: (open: boolean) => void;
+
+  // 软件自动检查与更新弹窗
+  autoCheckUpdate: boolean;
+  setAutoCheckUpdate: (enabled: boolean) => void;
+  skippedUpdateVersion: string | null;
+  clearSkippedUpdateVersion: () => void;
+  checkingUpdate: boolean;
+  availableUpdate: AppUpdateHandle | null;
+  hasUpdateBadge: boolean;
   updateDialogOpen: boolean;
   setUpdateDialogOpen: (open: boolean) => void;
+  updateProgress: UpdateDownloadProgress;
+  updateError: string | null;
+  checkForAppUpdate: (mode: "auto" | "manual") => Promise<void>;
+  installAvailableUpdate: () => Promise<void>;
+  dismissUpdateDialog: () => void;
+  skipAvailableUpdate: () => void;
+  openReleasesPage: () => Promise<void>;
 
   // 客户端名称快速查找
   clientNameMap: Map<string, string>;
@@ -248,7 +285,7 @@ function fallbackPlatformInfo(isDesktop: boolean): PlatformInfo {
   return {
     os,
     arch: "unknown",
-    app_version: "0.3.1",
+    app_version: "0.3.2",
     runtime_kind: isDesktop ? "desktop" : "web_admin",
     lan_ipv4: [],
     lan_ipv6: [],
@@ -266,6 +303,7 @@ function fallbackPlatformInfo(isDesktop: boolean): PlatformInfo {
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const isDesktop = isTauriRuntime();
+  const [windowVisible, setWindowVisible] = useState(true);
   const [activeView, setActiveView] = useState<ViewName>("overview");
   const [filteringTab, setFilteringTab] = useState<FilteringTab>("blocklists");
   const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsTab>("trace");
@@ -277,7 +315,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [clientEditPrefill, setClientEditPrefill] = useState<ClientEditPrefill | null>(null);
 
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
-  const [appVersion, setAppVersion] = useState("0.3.1");
+  const [appVersion, setAppVersion] = useState("0.3.2");
   const [webAuthState, setWebAuthState] = useState<WebAuthState | null>(isDesktop ? { passwordConfigured: true, authenticated: true } : null);
   const [webAuthNotice, setWebAuthNotice] = useState<string | null>(null);
   const [webAuthError, setWebAuthError] = useState<string | null>(null);
@@ -305,7 +343,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [confirmRequest, setConfirmRequest] = useState<ConfirmDialogRequest | null>(null);
   const confirmResolverRef = useRef<((accepted: boolean) => void) | null>(null);
   const [systemDnsFallbackOpen, setSystemDnsFallbackOpen] = useState(false);
+  const [autoCheckUpdate, setAutoCheckUpdateState] = useState<boolean>(getAutoCheckUpdatePreference);
+  const [skippedUpdateVersion, setSkippedUpdateVersionState] = useState<string | null>(
+    getSkippedUpdateVersion,
+  );
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateHandle | null>(null);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress>(IDLE_UPDATE_PROGRESS);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+
+  const checkingUpdateRef = useRef(false);
+  const installingUpdateRef = useRef(false);
+  const availableUpdateRef = useRef<AppUpdateHandle | null>(null);
+  availableUpdateRef.current = availableUpdate;
+  const skippedUpdateVersionRef = useRef<string | null>(skippedUpdateVersion);
+  skippedUpdateVersionRef.current = skippedUpdateVersion;
+  const sessionDismissedVersionsRef = useRef<Set<string>>(new Set());
+  const appVersionRef = useRef(appVersion);
+  appVersionRef.current = appVersion;
 
   const changedFieldCount = useMemo(() => countChangedFields(savedConfig, config), [savedConfig, config]);
   const configDirty = changedFieldCount > 0;
@@ -335,6 +391,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const platformRef = useRef(platform);
   platformRef.current = platform;
+
+  const activeViewRef = useRef(activeView);
+  activeViewRef.current = activeView;
+
+  const windowVisibleRef = useRef(windowVisible);
+  windowVisibleRef.current = windowVisible;
 
   const clearProtectedSessionData = useCallback(() => {
     sessionGenRef.current += 1;
@@ -775,6 +837,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (issues.length > 0) {
         const first = issues[0];
         navigate(first.view, {
+          filteringTab:
+            first.view === "filtering"
+              ? first.fieldId === "dns_rewrites"
+                ? "rewrites"
+                : "blocklists"
+              : undefined,
           diagnosticsTab: first.view === "diagnostics" ? "security" : undefined,
           settingsTab: first.view === "settings" ? "general" : undefined,
         });
@@ -828,6 +896,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const mapped = mapBackendConfigError(message);
         if (mapped) {
           navigate(mapped.view, {
+            filteringTab:
+              mapped.view === "filtering"
+                ? mapped.fieldId === "dns_rewrites"
+                  ? "rewrites"
+                  : "blocklists"
+                : undefined,
             diagnosticsTab: mapped.view === "diagnostics" ? "security" : undefined,
             settingsTab: mapped.view === "settings" ? "general" : undefined,
           });
@@ -1048,6 +1122,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }),
     );
     register(
+      listen<boolean>("window-visibility-changed", ({ payload }) => {
+        const wasVisible = windowVisibleRef.current;
+        windowVisibleRef.current = payload;
+        setWindowVisible(payload);
+        // 窗口从托盘重新显示时立即补一次轻量同步，避免看到隐藏前的旧数据。
+        if (!wasVisible && payload) {
+          void refreshPlatformAndHealth(true);
+          if (activeViewRef.current === "overview") {
+            void refreshStatusOnly(false, undefined, true);
+          }
+        }
+      }),
+    );
+    register(
       listen<NavigableView>("navigate-view", ({ payload }) => {
         navigate(payload);
       }),
@@ -1061,7 +1149,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [applyFreshHealth, isDesktop, navigate, refreshStatusOnly, syncAuthoritativeConfigFields]);
+  }, [
+    applyFreshHealth,
+    isDesktop,
+    navigate,
+    refreshPlatformAndHealth,
+    refreshStatusOnly,
+    syncAuthoritativeConfigFields,
+  ]);
 
   // 全局快捷键：Ctrl/Cmd + K 打开命令面板，Ctrl/Cmd + S 保存配置（Web 未认证时禁用）
   useEffect(() => {
@@ -1081,18 +1176,239 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [saveConfig]);
 
-  // 页面可见时轻量周期同步健康状态与概览统计（携带 background 标记，不续期 Web 空闲超时）
+  // 仅在窗口真实可见时轻量周期同步健康状态与概览统计（隐藏到托盘时彻底停止定时器）
   useEffect(() => {
+    if (!windowVisible) return;
     if (!isDesktop && !webAuthState?.authenticated) return;
     const timer = window.setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || !windowVisibleRef.current) return;
       void refreshPlatformAndHealth(true);
       if (activeView === "overview") {
         void refreshStatusOnly(false, undefined, true);
       }
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [activeView, isDesktop, refreshPlatformAndHealth, refreshStatusOnly, webAuthState?.authenticated]);
+  }, [
+    activeView,
+    isDesktop,
+    refreshPlatformAndHealth,
+    refreshStatusOnly,
+    webAuthState?.authenticated,
+    windowVisible,
+  ]);
+
+  const releaseUpdateHandle = useCallback((handle: AppUpdateHandle | null) => {
+    if (!handle) return;
+    void handle.close().catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (!installingUpdateRef.current) {
+        releaseUpdateHandle(availableUpdateRef.current);
+      }
+    };
+  }, [releaseUpdateHandle]);
+
+  const setAutoCheckUpdate = useCallback((enabled: boolean) => {
+    setAutoCheckUpdatePreference(enabled);
+    setAutoCheckUpdateState(enabled);
+  }, []);
+
+  const clearSkippedUpdateVersion = useCallback(() => {
+    setSkippedUpdateVersion(null);
+    setSkippedUpdateVersionState(null);
+  }, []);
+
+  const openReleasesPage = useCallback(async () => {
+    try {
+      if (isDesktop && !isPreviewMode()) {
+        const { openUrl } = await import("@tauri-apps/plugin-opener");
+        await openUrl(RELEASES_URL);
+      } else {
+        window.open(RELEASES_URL, "_blank", "noopener,noreferrer");
+      }
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [isDesktop, pushToast]);
+
+  const checkForAppUpdate = useCallback(
+    async (mode: "auto" | "manual") => {
+      if (checkingUpdateRef.current || installingUpdateRef.current) {
+        return;
+      }
+      const preview = isPreviewMode();
+      const previewUpdateDemo = preview && isPreviewUpdateDemoEnabled();
+      if (!isDesktop || (preview && !previewUpdateDemo)) {
+        if (mode === "manual") {
+          pushToast(t("当前版本已是最新稳定版 v{p0}", { p0: appVersionRef.current }), "info");
+        }
+        return;
+      }
+
+      checkingUpdateRef.current = true;
+      setCheckingUpdate(true);
+      try {
+        let nextUpdate: AppUpdateHandle | null = null;
+        if (previewUpdateDemo) {
+          nextUpdate = createPreviewUpdateHandle(appVersionRef.current);
+        } else {
+          const { check } = await import("@tauri-apps/plugin-updater");
+          nextUpdate = await check({ timeout: UPDATE_CHECK_TIMEOUT_MS });
+        }
+        setLastUpdateCheckAt(Date.now());
+
+        if (nextUpdate) {
+          const previous = availableUpdateRef.current;
+          if (previous && previous !== nextUpdate) {
+            releaseUpdateHandle(previous);
+          }
+          setAvailableUpdate(nextUpdate);
+          setUpdateError(null);
+          setUpdateProgress(IDLE_UPDATE_PROGRESS);
+
+          if (mode === "manual") {
+            sessionDismissedVersionsRef.current.delete(nextUpdate.version);
+            setUpdateDialogOpen(true);
+          } else if (
+            shouldAutoOpenUpdateDialog({
+              version: nextUpdate.version,
+              skippedVersion: skippedUpdateVersionRef.current,
+              dismissedVersions: sessionDismissedVersionsRef.current,
+            })
+          ) {
+            setUpdateDialogOpen(true);
+          }
+        } else {
+          const previous = availableUpdateRef.current;
+          if (previous) {
+            releaseUpdateHandle(previous);
+            setAvailableUpdate(null);
+          }
+          if (mode === "manual") {
+            pushToast(t("当前已是最新版本 v{p0}", { p0: appVersionRef.current }), "success");
+          }
+        }
+      } catch (error) {
+        // 自动检查失败静默吞掉，避免离线或代理波动时打扰用户；手动检查则明确报错。
+        if (mode === "manual") {
+          pushToast(error instanceof Error ? error.message : String(error), "error");
+        }
+      } finally {
+        checkingUpdateRef.current = false;
+        setCheckingUpdate(false);
+      }
+    },
+    [isDesktop, pushToast, releaseUpdateHandle],
+  );
+
+  const dismissUpdateDialog = useCallback(() => {
+    if (installingUpdateRef.current) return;
+    const current = availableUpdateRef.current;
+    if (current) {
+      sessionDismissedVersionsRef.current.add(current.version);
+    }
+    setUpdateDialogOpen(false);
+    setUpdateError(null);
+  }, []);
+
+  const skipAvailableUpdate = useCallback(() => {
+    if (installingUpdateRef.current) return;
+    const current = availableUpdateRef.current;
+    if (!current) return;
+    setSkippedUpdateVersion(current.version);
+    setSkippedUpdateVersionState(current.version);
+    sessionDismissedVersionsRef.current.add(current.version);
+    setUpdateDialogOpen(false);
+    setUpdateError(null);
+    pushToast(t("已跳过版本 v{p0} 的自动提醒", { p0: current.version }), "info");
+  }, [pushToast]);
+
+  const installAvailableUpdate = useCallback(async () => {
+    const target = availableUpdateRef.current;
+    if (!target || installingUpdateRef.current) return;
+    installingUpdateRef.current = true;
+    setUpdateError(null);
+    setUpdateProgress({
+      phase: "downloading",
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: null,
+    });
+    try {
+      await target.downloadAndInstall((event) => {
+        setUpdateProgress((prev) => accumulateDownloadProgress(prev, event));
+      });
+      if (isPreviewMode()) {
+        setUpdateDialogOpen(false);
+        setUpdateProgress(IDLE_UPDATE_PROGRESS);
+        pushToast(t("发现新版本 v{p0}", { p0: target.version }), "success");
+        return;
+      }
+      const { relaunch } = await import("@tauri-apps/plugin-process");
+      await relaunch();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setUpdateError(message);
+      setUpdateProgress(IDLE_UPDATE_PROGRESS);
+      pushToast(message, "error");
+    } finally {
+      installingUpdateRef.current = false;
+    }
+  }, [pushToast]);
+
+  // 启动后延迟静默检查更新（避开首屏初始化与服务探测）
+  useEffect(() => {
+    const preview = isPreviewMode();
+    const previewUpdateDemo = preview && isPreviewUpdateDemoEnabled();
+    if (!isDesktop || !autoCheckUpdate) return;
+    if (preview && !previewUpdateDemo) return;
+    if (!previewUpdateDemo && import.meta.env.DEV) return;
+
+    const delayMs = previewUpdateDemo ? 200 : AUTO_UPDATE_STARTUP_DELAY_MS;
+    const timer = window.setTimeout(() => {
+      if (
+        previewUpdateDemo ||
+        shouldRunAutoUpdateCheck({
+          isDesktop,
+          isPreview: preview,
+          isDev: import.meta.env.DEV,
+          autoCheckEnabled: autoCheckUpdate,
+          lastCheckedAt: getLastUpdateCheckAt(),
+        })
+      ) {
+        void checkForAppUpdate("auto");
+      }
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [autoCheckUpdate, checkForAppUpdate, isDesktop]);
+
+  // 托盘常驻或长时间开启窗口时，在窗口可见状态下按 6 小时节流静默补查一次
+  useEffect(() => {
+    const preview = isPreviewMode();
+    if (!isDesktop || preview || import.meta.env.DEV || !autoCheckUpdate || !windowVisible) {
+      return;
+    }
+    const maybeCheck = () => {
+      if (document.hidden || !windowVisibleRef.current) return;
+      if (
+        shouldRunAutoUpdateCheck({
+          isDesktop,
+          isPreview: false,
+          isDev: false,
+          autoCheckEnabled: autoCheckUpdate,
+          lastCheckedAt: getLastUpdateCheckAt(),
+        })
+      ) {
+        void checkForAppUpdate("auto");
+      }
+    };
+    // 从托盘唤醒窗口若已超过 6 小时未检查，立刻补查一次
+    maybeCheck();
+    const timer = window.setInterval(maybeCheck, AUTO_UPDATE_POLL_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [autoCheckUpdate, checkForAppUpdate, isDesktop, windowVisible]);
 
   // 统计窗口变化时刷新状态
   useEffect(() => {
@@ -1123,6 +1439,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     commandPaletteOpen,
     setCommandPaletteOpen,
     isDesktop,
+    windowVisible,
     platform,
     appVersion,
     webAuthState,
@@ -1174,8 +1491,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
     resolveConfirm,
     systemDnsFallbackOpen,
     setSystemDnsFallbackOpen,
+    autoCheckUpdate,
+    setAutoCheckUpdate,
+    skippedUpdateVersion,
+    clearSkippedUpdateVersion,
+    checkingUpdate,
+    availableUpdate,
+    hasUpdateBadge:
+      availableUpdate !== null && availableUpdate.version !== skippedUpdateVersion,
     updateDialogOpen,
     setUpdateDialogOpen,
+    updateProgress,
+    updateError,
+    checkForAppUpdate,
+    installAvailableUpdate,
+    dismissUpdateDialog,
+    skipAvailableUpdate,
+    openReleasesPage,
     clientNameMap,
   };
 

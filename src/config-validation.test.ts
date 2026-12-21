@@ -56,6 +56,37 @@ describe("validateConfigDraft", () => {
       code: "monitoring_port_conflict",
     });
   });
+
+  it("校验自定义订阅下载代理支持 HTTP/HTTPS/SOCKS5 且拦截无效地址", () => {
+    for (const url of [
+      "http://127.0.0.1:7897",
+      "https://proxy.example:8443",
+      "socks5://127.0.0.1:7897",
+      "socks5h://127.0.0.1:7897",
+    ]) {
+      expect(
+        validateConfigDraft({
+          ...validConfig,
+          filter_proxy_mode: "custom",
+          filter_proxy_url: url,
+        }),
+      ).toEqual([]);
+    }
+
+    for (const badUrl of ["", "ftp://127.0.0.1:21", "127.0.0.1:7897", "socks5://"]) {
+      expect(
+        validateConfigDraft({
+          ...validConfig,
+          filter_proxy_mode: "custom",
+          filter_proxy_url: badUrl,
+        }),
+      ).toContainEqual({
+        fieldId: "filter_proxy_url",
+        view: "filtering",
+        code: "filter_proxy_url",
+      });
+    }
+  });
 });
 
 describe("mapBackendConfigError", () => {
@@ -85,5 +116,8 @@ describe("mapBackendConfigError", () => {
         "监听 UDP 0.0.0.0:53 失败：通常每个套接字地址只允许使用一次。 (os error 10048)",
       ),
     ).toEqual({ fieldId: "listen_port", view: "dns" });
+    expect(
+      mapBackendConfigError("过滤器下载代理必须是有效的 HTTP、HTTPS 或 SOCKS5 地址"),
+    ).toEqual({ fieldId: "filter_proxy_url", view: "filtering" });
   });
 });

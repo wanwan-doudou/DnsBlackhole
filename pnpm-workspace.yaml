@@ -3,4 +3,3 @@ minimumReleaseAgeExclude:
   - vitest@5.1.2
   - '@vitest/spy@5.1.2'
   - '@tauri-apps/plugin-dialog@2.9.0'
-  - lucide-react@1.85.0

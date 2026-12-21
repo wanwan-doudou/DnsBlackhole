@@ -2,22 +2,23 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const TASK_POOL_MIN_THREADS: usize = 8;
+const TASK_POOL_MIN_THREADS: usize = 4;
+const TASK_POOL_DEFAULT_MAX_MIN_THREADS: usize = 8;
 // 每个 DNS worker 在并发转发模式下会同时提交多个上游任务（最多
-// MAX_PARALLEL_UPSTREAMS_PER_QUERY 个），突发时允许扩到 worker 数 × 单查询并行度；
-// 空闲后收回额外线程，避免日常低负载也永久承担峰值线程数。
+// MAX_PARALLEL_UPSTREAMS_PER_QUERY 个），突发时允许扩到上限；
+// 空闲后及时收回额外线程，避免日常低负载永久承担峰值线程数。
 const TASK_POOL_MAX_THREADS: usize = 128;
 const TASK_POOL_MAX_THREADS_PER_CORE: usize = 8;
 const TASK_POOL_QUEUE_CAPACITY: usize = 4096;
 const COORDINATION_POOL_THREADS: usize = 4;
 const COORDINATION_POOL_QUEUE_CAPACITY: usize = 256;
-const TASK_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const TASK_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const TASK_POOL_THREAD_STACK_SIZE: usize = 1024 * 1024;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
@@ -32,6 +33,11 @@ struct TaskPoolShared {
     ready: Condvar,
     worker_count: AtomicUsize,
     idle_workers: AtomicUsize,
+    created_at: Instant,
+    /// 最近一次需要扩容或队列饱和的相对毫秒数。
+    /// Windows Condvar 偏 FIFO 唤醒，轻负载下多余线程会被轮流分派 1 个任务而迟迟凑不够单线程连续超时；
+    /// 结合全局突发结束时间，只要高并发已过去且仍有足够基础线程待命，即可回收多余线程。
+    last_burst_ms: AtomicU64,
     min_threads: usize,
     max_threads: usize,
     queue_capacity: usize,
@@ -52,7 +58,7 @@ fn task_pool() -> &'static TaskPool {
             .map(|count| count.get())
             .unwrap_or(TASK_POOL_MIN_THREADS)
             .max(1);
-        let min_threads = cores.clamp(TASK_POOL_MIN_THREADS, 32);
+        let min_threads = cores.clamp(TASK_POOL_MIN_THREADS, TASK_POOL_DEFAULT_MAX_MIN_THREADS);
         let max_threads = cores
             .saturating_mul(TASK_POOL_MAX_THREADS_PER_CORE)
             .clamp(min_threads, TASK_POOL_MAX_THREADS);
@@ -92,6 +98,8 @@ impl TaskPool {
             ready: Condvar::new(),
             worker_count: AtomicUsize::new(0),
             idle_workers: AtomicUsize::new(0),
+            created_at: Instant::now(),
+            last_burst_ms: AtomicU64::new(0),
             min_threads,
             max_threads,
             queue_capacity: queue_capacity.max(1),
@@ -118,10 +126,12 @@ impl TaskPool {
 
         // 基础线程足够日常负载；只有排队任务超过当前空闲 worker 时才按需扩容。
         // 每次提交最多补一个，连续突发会自然扩到上限而不会一次性创建 128 个线程。
-        if queued > self.shared.idle_workers.load(Ordering::Acquire)
-            && self.shared.worker_count.load(Ordering::Acquire) < self.shared.max_threads
-        {
-            spawn_worker(&self.shared);
+        let idle = self.shared.idle_workers.load(Ordering::Acquire);
+        if queued > idle {
+            self.shared.record_burst();
+            if self.shared.worker_count.load(Ordering::Acquire) < self.shared.max_threads {
+                spawn_worker(&self.shared);
+            }
         }
         true
     }
@@ -160,6 +170,23 @@ fn spawn_worker(shared: &Arc<TaskPoolShared>) {
     }
 }
 
+impl TaskPoolShared {
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn record_burst(&self) {
+        self.last_burst_ms
+            .store(self.elapsed_ms(), Ordering::Release);
+    }
+
+    fn burst_cooled_down(&self) -> bool {
+        let idle_ms = u64::try_from(self.idle_timeout.as_millis()).unwrap_or(u64::MAX);
+        let last_burst = self.last_burst_ms.load(Ordering::Acquire);
+        self.elapsed_ms().saturating_sub(last_burst) >= idle_ms
+    }
+}
+
 fn worker_loop(shared: Arc<TaskPoolShared>) {
     loop {
         let task = {
@@ -170,6 +197,13 @@ fn worker_loop(shared: Arc<TaskPoolShared>) {
             loop {
                 if let Some(task) = state.queue.pop_front() {
                     break task;
+                }
+
+                if shared.burst_cooled_down()
+                    && shared.idle_workers.load(Ordering::Acquire) >= shared.min_threads
+                    && try_retire_worker(&shared)
+                {
+                    return;
                 }
 
                 shared.idle_workers.fetch_add(1, Ordering::AcqRel);
@@ -345,5 +379,49 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(pool.worker_count(), 1, "空闲 worker 应回收到基础规模");
+    }
+
+    #[test]
+    fn elastic_pool_retires_excess_workers_under_steady_light_traffic() {
+        let pool = TaskPool::new(1, 4, 16, Duration::from_millis(30));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        for _ in 0..4 {
+            let started_tx = started_tx.clone();
+            let release_rx = Arc::clone(&release_rx);
+            assert!(pool.try_spawn(Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().expect("release lock").recv();
+            })));
+        }
+        for _ in 0..4 {
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("突发任务应并行启动");
+        }
+        assert_eq!(pool.worker_count(), 4);
+        for _ in 0..4 {
+            release_tx.send(()).expect("任务应可释放");
+        }
+
+        // 突发结束后持续投递轻负载（间隔小于 idle_timeout），验证多余线程不会因轮流唤醒而滞留。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.worker_count() != 1 && Instant::now() < deadline {
+            let (done_tx, done_rx) = mpsc::channel();
+            assert!(pool.try_spawn(Box::new(move || {
+                let _ = done_tx.send(());
+            })));
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("轻负载任务应完成");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            pool.worker_count(),
+            1,
+            "突发冷却后即使有持续轻负载，多余 worker 也应回收到基础规模"
+        );
     }
 }

@@ -31,6 +31,8 @@ use super::{
 
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 pub(super) const SERVICE_LOG_FILE: &str = "service.log";
+const SERVICE_LOG_BACKUP_FILE: &str = "service.log.1";
+const SERVICE_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -245,15 +247,23 @@ pub(super) fn write_service_log(message: &str) {
         return;
     };
     let _ = std::fs::create_dir_all(&data_dir);
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join(SERVICE_LOG_FILE))
-    {
+    let log_path = data_dir.join(SERVICE_LOG_FILE);
+    rotate_service_log_if_oversized(&log_path, &data_dir.join(SERVICE_LOG_BACKUP_FILE));
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or_default();
         let _ = writeln!(file, "[{timestamp}] {message}");
+    }
+}
+
+fn rotate_service_log_if_oversized(log_path: &std::path::Path, backup_path: &std::path::Path) {
+    if std::fs::metadata(log_path)
+        .ok()
+        .is_some_and(|meta| meta.len() >= SERVICE_LOG_MAX_BYTES)
+    {
+        let _ = std::fs::remove_file(backup_path);
+        let _ = std::fs::rename(log_path, backup_path);
     }
 }

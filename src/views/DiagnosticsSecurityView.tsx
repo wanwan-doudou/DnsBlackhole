@@ -17,6 +17,7 @@ import {
   diagnoseDns,
 } from "../api";
 import { CustomSelect } from "../components/CustomSelect";
+import { FilterProxyFields } from "../components/FilterProxyFields";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow } from "../components/Switch";
 import { formatCount, formatElapsedMs, formatTime } from "../format";
@@ -24,7 +25,7 @@ import { useI18n } from "../i18n";
 import { passwordIssue } from "../login";
 import { dnsQueryTypeLabel } from "../query-log-render";
 import { useApp } from "../store/AppContext";
-import type { DiagnosticStepStatus, EnhancedDnsDiagnosticReport, FilterProxyMode } from "../types";
+import type { DiagnosticStepStatus, EnhancedDnsDiagnosticReport } from "../types";
 
 const RECORD_TYPES = ["A", "AAAA", "CNAME", "HTTPS", "MX", "NS", "PTR", "SOA", "SRV", "SVCB", "TXT"] as const;
 
@@ -565,43 +566,23 @@ export function DiagnosticsSecurityView() {
                 />
               </label>
 
-              <div className="field">
-                <span className="field-label">{t("订阅下载代理")}</span>
-                <CustomSelect
-                  value={config.filter_proxy_mode}
-                  options={[
-                    { value: "system", label: t("跟随系统代理") },
-                    { value: "direct", label: t("直接连接") },
-                    { value: "custom", label: t("自定义代理") },
-                  ]}
-                  onChange={(val) =>
-                    updateConfig((prev) => ({
-                      ...prev,
-                      filter_proxy_mode: val as FilterProxyMode,
-                      filter_system_proxy_url:
-                        val === "system" ? (detectedSystemProxy ?? prev.filter_system_proxy_url) : prev.filter_system_proxy_url,
-                    }))
-                  }
-                />
-                <span className="field-help mono">
-                  {detectedSystemProxy
-                    ? t("已检测到系统代理：{p0}", { p0: detectedSystemProxy })
-                    : t("当前未检测到系统代理")}
-                </span>
-              </div>
-
-              {config.filter_proxy_mode === "custom" && (
-                <label className="field">
-                  <span className="field-label">{t("自定义代理地址")}</span>
-                  <input
-                    id="filter_proxy_url"
-                    className="text-input mono"
-                    value={config.filter_proxy_url}
-                    placeholder="http://127.0.0.1:7897"
-                    onChange={(e) => updateConfig((prev) => ({ ...prev, filter_proxy_url: e.target.value }))}
-                  />
-                </label>
-              )}
+              <FilterProxyFields
+                layout="stack"
+                mode={config.filter_proxy_mode}
+                proxyUrl={config.filter_proxy_url}
+                cachedSystemProxy={config.filter_system_proxy_url}
+                detectedSystemProxy={detectedSystemProxy}
+                isDesktop={isDesktop}
+                onModeChange={(val) =>
+                  updateConfig((prev) => ({
+                    ...prev,
+                    filter_proxy_mode: val,
+                    filter_system_proxy_url:
+                      val === "system" ? (detectedSystemProxy ?? prev.filter_system_proxy_url) : prev.filter_system_proxy_url,
+                  }))
+                }
+                onProxyUrlChange={(url) => updateConfig((prev) => ({ ...prev, filter_proxy_url: url }))}
+              />
 
               <SettingSwitchRow
                 id="allow_insecure_http"

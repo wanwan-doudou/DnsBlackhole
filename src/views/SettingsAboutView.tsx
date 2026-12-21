@@ -1,4 +1,3 @@
-import type { Update } from "@tauri-apps/plugin-updater";
 import {
   Copy,
   Download,
@@ -12,7 +11,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   clearFilterCache,
   clearQueryLogs,
@@ -34,7 +33,6 @@ import appIconUrl from "../app-icon.png";
 import { CustomSelect } from "../components/CustomSelect";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow } from "../components/Switch";
-import { UpdateDialog } from "../components/UpdateDialog";
 import { chooseConfigBackup, exportConfigBackup, exportSanitizedDiagnostics } from "../config-transfer";
 import { formatBytes } from "../format";
 import { useI18n, type LocalePreference } from "../i18n";
@@ -77,33 +75,20 @@ export function SettingsAboutView() {
     confirmAction,
     pushToast,
     setSystemDnsFallbackOpen,
+    autoCheckUpdate,
+    setAutoCheckUpdate,
+    skippedUpdateVersion,
+    clearSkippedUpdateVersion,
+    checkingUpdate,
+    availableUpdate,
+    setUpdateDialogOpen,
+    checkForAppUpdate,
   } = useApp();
 
   const [serviceBusy, setServiceBusy] = useState(false);
   const [sysDnsBusy, setSysDnsBusy] = useState(false);
   const [pendingStorageTarget, setPendingStorageTarget] = useState<StorageTargetInfo | null>(null);
   const [migratingStorage, setMigratingStorage] = useState(false);
-
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateFound, setUpdateFound] = useState<Update | null>(null);
-  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
-  const installingUpdateRef = useRef(false);
-  const updateFoundRef = useRef<Update | null>(null);
-  updateFoundRef.current = updateFound;
-
-  const releaseUpdateHandle = useCallback((handle: Update | null) => {
-    if (!handle) return;
-    void handle.close().catch(() => {});
-  }, []);
-
-  // 组件卸载时释放未安装的 Tauri 更新句柄，避免原生资源泄漏。
-  useEffect(() => {
-    return () => {
-      if (!installingUpdateRef.current) {
-        releaseUpdateHandle(updateFoundRef.current);
-      }
-    };
-  }, [releaseUpdateHandle]);
 
   const os = platform?.os ?? "windows";
 
@@ -336,56 +321,6 @@ export function SettingsAboutView() {
       pushToast(t("已复制脱敏运行环境摘要"), "success");
     } catch {
       pushToast(t("复制失败"), "error");
-    }
-  };
-
-  const handleCheckUpdate = async () => {
-    if (!isDesktop || isPreviewMode()) {
-      pushToast(t("当前版本已是最新稳定版 v{p0}", { p0: appVersion }), "info");
-      return;
-    }
-    setCheckingUpdate(true);
-    try {
-      const { check } = await import("@tauri-apps/plugin-updater");
-      const update = await check();
-      if (update) {
-        releaseUpdateHandle(updateFoundRef.current);
-        setUpdateFound(update);
-        setUpdateDialogOpen(true);
-      } else {
-        pushToast(t("当前已是最新版本 v{p0}", { p0: appVersion }), "success");
-      }
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
-    } finally {
-      setCheckingUpdate(false);
-    }
-  };
-
-  const handleCloseUpdateDialog = () => {
-    setUpdateDialogOpen(false);
-    if (!installingUpdateRef.current) {
-      releaseUpdateHandle(updateFoundRef.current);
-      setUpdateFound(null);
-    }
-  };
-
-  const handleInstallUpdate = async () => {
-    const target = updateFoundRef.current;
-    if (!target) return;
-    installingUpdateRef.current = true;
-    try {
-      await target.downloadAndInstall();
-      const { relaunch } = await import("@tauri-apps/plugin-process");
-      await relaunch();
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
-    } finally {
-      installingUpdateRef.current = false;
-      releaseUpdateHandle(target);
-      if (updateFoundRef.current === target) {
-        setUpdateFound(null);
-      }
     }
   };
 
@@ -974,17 +909,70 @@ export function SettingsAboutView() {
               </div>
 
               {isDesktop && (
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={checkingUpdate}
-                  onClick={() => void handleCheckUpdate()}
-                >
-                  <RefreshCw size={14} className={checkingUpdate ? "spin" : ""} />
-                  {checkingUpdate ? t("正在检查更新…") : t("检查软件更新")}
-                </button>
+                <div className="btn-group">
+                  {availableUpdate && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => setUpdateDialogOpen(true)}
+                    >
+                      <Download size={14} />
+                      {t("立即查看并更新")}（v{availableUpdate.version}）
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={availableUpdate ? "btn" : "btn btn-primary"}
+                    disabled={checkingUpdate}
+                    onClick={() => void checkForAppUpdate("manual")}
+                  >
+                    <RefreshCw size={14} className={checkingUpdate ? "spin" : ""} />
+                    {checkingUpdate ? t("正在检查更新…") : t("检查软件更新")}
+                  </button>
+                </div>
               )}
             </div>
+
+            {isDesktop && (
+              <>
+                <hr className="panel-divider" />
+                <SettingSwitchRow
+                  id="auto_check_update"
+                  title={t("自动检查软件更新")}
+                  description={t(
+                    "启动应用或运行间隔满 6 小时后静默检查新版本并弹窗提醒；检查失败时不会打扰。",
+                  )}
+                  checked={autoCheckUpdate}
+                  onChange={setAutoCheckUpdate}
+                />
+                {skippedUpdateVersion && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "8px 12px",
+                      borderRadius: 8,
+                      border: "1px solid var(--border-subtle)",
+                      background: "var(--bg-surface-subtle)",
+                      fontSize: 12.5,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <span className="mono">{t("已跳过版本 v{p0}", { p0: skippedUpdateVersion })}</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={clearSkippedUpdateVersion}
+                    >
+                      {t("恢复提醒")}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
           </section>
 
           <div className="grid-2">
@@ -1057,17 +1045,6 @@ export function SettingsAboutView() {
           </div>
         </div>
       )}
-
-      <UpdateDialog
-        open={updateDialogOpen}
-        currentVersion={appVersion}
-        update={updateFound}
-        releaseNotes={updateFound?.body ?? ""}
-        manualUrl={ABOUT_LINKS.releases}
-        onClose={handleCloseUpdateDialog}
-        onInstall={handleInstallUpdate}
-        onOpenManual={() => void openExternal(ABOUT_LINKS.releases)}
-      />
     </div>
   );
 }

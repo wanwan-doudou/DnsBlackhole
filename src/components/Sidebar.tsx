@@ -37,6 +37,7 @@ export function Sidebar() {
     handlePauseProtection,
     handleResumeProtection,
     logoutWeb,
+    hasUpdateBadge,
   } = useApp();
   const [pauseMenuOpen, setPauseMenuOpen] = useState(false);
 
@@ -49,14 +50,29 @@ export function Sidebar() {
     health !== null &&
     (!health.service_installed || health.service_needs_repair || health.service_requires_approval);
 
-  const navItems: Array<{ id: ViewName; label: string; icon: typeof LayoutDashboard; alert?: boolean }> = [
-    { id: "overview", label: t("概览"), icon: LayoutDashboard, alert: needsSetup },
+  const navItems: Array<{
+    id: ViewName;
+    label: string;
+    icon: typeof LayoutDashboard;
+    badge?: { label: string; tone: "warning" | "accent" };
+  }> = [
+    {
+      id: "overview",
+      label: t("概览"),
+      icon: LayoutDashboard,
+      badge: needsSetup ? { label: "!", tone: "warning" } : undefined,
+    },
     { id: "logs", label: t("查询日志"), icon: FileSearch },
     { id: "clients", label: t("客户端与策略"), icon: Users },
     { id: "filtering", label: t("过滤与重写"), icon: Filter },
     { id: "dns", label: t("DNS 引擎"), icon: Server },
     { id: "diagnostics", label: t("诊断与安全"), icon: ShieldCheck },
-    { id: "settings", label: t("设置与关于"), icon: Settings },
+    {
+      id: "settings",
+      label: t("设置与关于"),
+      icon: Settings,
+      badge: hasUpdateBadge ? { label: t("新"), tone: "accent" } : undefined,
+    },
   ];
 
   const guardDotClass = needsSetup
@@ -135,7 +151,11 @@ export function Sidebar() {
             >
               <Icon size={17} strokeWidth={1.8} style={{ flexShrink: 0 }} />
               <span className="sidebar-nav-label">{item.label}</span>
-              {item.alert && <span className="sidebar-nav-badge">!</span>}
+              {item.badge && (
+                <span className={`sidebar-nav-badge${item.badge.tone === "accent" ? " accent" : ""}`}>
+                  {item.badge.label}
+                </span>
+              )}
             </button>
           );
         })}

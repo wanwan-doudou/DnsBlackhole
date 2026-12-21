@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleSummary {
@@ -41,6 +41,8 @@ pub(crate) struct CompiledRules {
     sources: Vec<Box<str>>,
     summary: RuleSummary,
     has_dnsrewrites: bool,
+    has_important_blocks: bool,
+    has_important_allows: bool,
     /// 本次编译收集到的 badfilter 禁用目标。增量合并自定义规则时要继续尊重它，
     /// 否则被清单 badfilter 禁掉的规则会从自定义规则那边重新生效。
     disabled: HashSet<Box<str>>,
@@ -50,28 +52,49 @@ pub(crate) struct CompiledRules {
     base: Option<Arc<CompiledRules>>,
 }
 
+/// 紧凑的规范规则哈希表：所有域名拼接进单块连续字节池 `arena`，
+/// 每个槽位仅占 8 字节（4B 偏移 + 1B 长度 + 1B 形态 + 2B 来源索引），
+/// 消除数百万次 `Box<str>` 零散堆分配并避免 2 的幂过度扩容。
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct CompactSimpleMap {
+    #[serde(with = "chunked_bytes")]
+    arena: Box<[u8]>,
+    #[serde(with = "compact_slots_bytes")]
+    slots: Box<[CompactSimpleSlot]>,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CompactSimpleSlot {
+    offset: u32,
+    /// 0 表示空槽；有效域名长度在 1..=255 之间。
+    len: u8,
+    /// `SimpleKind` 编码（0..=5）；构造期 `PROMOTED_KIND` 表示该域名已升级至 complex。
+    kind: u8,
+    source_id: u16,
+}
+
+const PROMOTED_KIND: u8 = u8::MAX;
+const SERIALIZE_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_DESERIALIZE_ARENA_BYTES: usize = 512 * 1024 * 1024;
+const MAX_DESERIALIZE_SLOTS: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct RuleSet {
-    exact: HashMap<Box<str>, RuleEntry>,
-    suffix: HashMap<Box<str>, RuleEntry>,
+    simple_exact: CompactSimpleMap,
+    simple_suffix: CompactSimpleMap,
+    complex_exact: HashMap<Box<str>, Box<[ComplexRule]>>,
+    complex_suffix: HashMap<Box<str>, Box<[ComplexRule]>>,
 }
 
-/// 绝大多数规则是无修饰符的规范写法（如 `||domain^`），原文可以在命中时由域名重建，
-/// 压缩成 4 字节的 Simple；带修饰符、非规范写法或同域名多条规则时才升级为完整形态。
-#[derive(Clone, Serialize, Deserialize)]
-enum RuleEntry {
-    Simple(SimpleRule),
-    Complex(Box<[ComplexRule]>),
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy)]
 struct SimpleRule {
     source_id: u16,
     kind: SimpleKind,
 }
 
 /// 能够由域名逐字节重建规则原文的规范形态
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy)]
 enum SimpleKind {
     /// `||domain^`（允许规则为 `@@||domain^`）
     Suffix,
@@ -85,6 +108,297 @@ enum SimpleKind {
     HostsZero6,
     /// `::1 domain`
     HostsLocal6,
+}
+
+impl SimpleKind {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Suffix => 0,
+            Self::ExactPlain => 1,
+            Self::HostsZero4 => 2,
+            Self::HostsLocal4 => 3,
+            Self::HostsZero6 => 4,
+            Self::HostsLocal6 => 5,
+        }
+    }
+
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Suffix),
+            1 => Some(Self::ExactPlain),
+            2 => Some(Self::HostsZero4),
+            3 => Some(Self::HostsLocal4),
+            4 => Some(Self::HostsZero6),
+            5 => Some(Self::HostsLocal6),
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+fn hash_domain(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    for &byte in remainder {
+        h = (h.rotate_left(5) ^ u64::from(byte)).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
+#[inline]
+fn slot_index(hash: u64, capacity: usize) -> usize {
+    // Lemire fast range reduction：无需 2 的幂对齐即可把 64 位哈希均匀映射到 [0, capacity)。
+    ((u128::from(hash) * u128::from(capacity as u64)) >> 64) as usize
+}
+
+/// 分块序列化大字节数组，让 `postcard::from_io` 通过 `deserialize_byte_buf`
+/// （走 `try_take_n_temp` 复用 1 MiB scratch 缓冲而非永久消耗它）分批顺序读取，
+/// 避免单字段超过 scratch 上限且免去逐字节 varint 编解码开销。
+mod chunked_bytes {
+    use super::*;
+    use serde::{
+        de::{self, DeserializeSeed, SeqAccess, Visitor},
+        ser::SerializeSeq,
+    };
+
+    struct BytesChunk<'a>(&'a [u8]);
+
+    impl Serialize for BytesChunk<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    struct AppendChunk<'a> {
+        out: &'a mut Vec<u8>,
+        total: usize,
+    }
+
+    impl<'de> DeserializeSeed<'de> for AppendChunk<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct ChunkVisitor<'a> {
+                out: &'a mut Vec<u8>,
+                total: usize,
+            }
+            impl Visitor<'_> for ChunkVisitor<'_> {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a byte chunk")
+                }
+
+                fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                    if self.out.len().saturating_add(value.len()) > self.total {
+                        return Err(de::Error::custom("arena chunk overflow"));
+                    }
+                    self.out.extend_from_slice(value);
+                    Ok(())
+                }
+
+                fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
+                    self.visit_bytes(&value)
+                }
+            }
+            // 必须使用 `deserialize_byte_buf`，让 postcard 走 `try_take_n_temp` 复用 scratch 缓冲。
+            deserializer.deserialize_byte_buf(ChunkVisitor {
+                out: self.out,
+                total: self.total,
+            })
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        let total = bytes.len() as u64;
+        let chunks = bytes.chunks(SERIALIZE_CHUNK_BYTES);
+        let mut seq = serializer.serialize_seq(Some(chunks.len() + 1))?;
+        seq.serialize_element(&total)?;
+        for chunk in chunks {
+            seq.serialize_element(&BytesChunk(chunk))?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<[u8]>, D::Error> {
+        struct ArenaVisitor;
+        impl<'de> Visitor<'de> for ArenaVisitor {
+            type Value = Box<[u8]>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("chunked arena bytes")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let total_u64: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let total = usize::try_from(total_u64)
+                    .map_err(|_| de::Error::custom("arena length overflow"))?;
+                if total > MAX_DESERIALIZE_ARENA_BYTES {
+                    return Err(de::Error::custom("arena exceeds maximum allowed size"));
+                }
+                let mut out = Vec::with_capacity(total);
+                while seq
+                    .next_element_seed(AppendChunk {
+                        out: &mut out,
+                        total,
+                    })?
+                    .is_some()
+                {}
+                if out.len() != total {
+                    return Err(de::Error::custom("arena length mismatch"));
+                }
+                Ok(out.into_boxed_slice())
+            }
+        }
+        deserializer.deserialize_seq(ArenaVisitor)
+    }
+}
+
+mod compact_slots_bytes {
+    use super::*;
+    use serde::{
+        de::{self, DeserializeSeed, SeqAccess, Visitor},
+        ser::SerializeSeq,
+    };
+
+    const SLOTS_PER_CHUNK: usize = SERIALIZE_CHUNK_BYTES / 8;
+
+    struct BytesChunk<'a>(&'a [u8]);
+
+    impl Serialize for BytesChunk<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    struct AppendSlotsChunk<'a> {
+        out: &'a mut Vec<CompactSimpleSlot>,
+        total: usize,
+    }
+
+    impl<'de> DeserializeSeed<'de> for AppendSlotsChunk<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            struct ChunkVisitor<'a> {
+                out: &'a mut Vec<CompactSimpleSlot>,
+                total: usize,
+            }
+            impl Visitor<'_> for ChunkVisitor<'_> {
+                type Value = ();
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a compact slots byte chunk")
+                }
+
+                fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                    let (chunks, remainder) = bytes.as_chunks::<8>();
+                    if !remainder.is_empty() {
+                        return Err(de::Error::custom("slot chunk is not 8-byte aligned"));
+                    }
+                    if self.out.len().saturating_add(chunks.len()) > self.total {
+                        return Err(de::Error::custom("slot chunk overflow"));
+                    }
+                    for raw in chunks {
+                        self.out.push(CompactSimpleSlot {
+                            offset: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                            len: raw[4],
+                            kind: raw[5],
+                            source_id: u16::from_le_bytes([raw[6], raw[7]]),
+                        });
+                    }
+                    Ok(())
+                }
+
+                fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
+                    self.visit_bytes(&value)
+                }
+            }
+            // 必须使用 `deserialize_byte_buf`，让 postcard 走 `try_take_n_temp` 复用 scratch 缓冲。
+            deserializer.deserialize_byte_buf(ChunkVisitor {
+                out: self.out,
+                total: self.total,
+            })
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        slots: &[CompactSimpleSlot],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let total = slots.len() as u64;
+        let chunks = slots.chunks(SLOTS_PER_CHUNK);
+        let mut seq = serializer.serialize_seq(Some(chunks.len() + 1))?;
+        seq.serialize_element(&total)?;
+        let mut scratch = Vec::with_capacity(slots.len().min(SLOTS_PER_CHUNK) * 8);
+        for chunk in chunks {
+            scratch.clear();
+            for slot in chunk {
+                scratch.extend_from_slice(&slot.offset.to_le_bytes());
+                scratch.push(slot.len);
+                scratch.push(slot.kind);
+                scratch.extend_from_slice(&slot.source_id.to_le_bytes());
+            }
+            seq.serialize_element(&BytesChunk(&scratch))?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<[CompactSimpleSlot]>, D::Error> {
+        struct SlotsVisitor;
+        impl<'de> Visitor<'de> for SlotsVisitor {
+            type Value = Box<[CompactSimpleSlot]>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("chunked compact slots")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let total_u64: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let total = usize::try_from(total_u64)
+                    .map_err(|_| de::Error::custom("slot count overflow"))?;
+                if total > MAX_DESERIALIZE_SLOTS {
+                    return Err(de::Error::custom("slot count exceeds maximum allowed size"));
+                }
+                let mut out = Vec::with_capacity(total);
+                while seq
+                    .next_element_seed(AppendSlotsChunk {
+                        out: &mut out,
+                        total,
+                    })?
+                    .is_some()
+                {}
+                if out.len() != total {
+                    return Err(de::Error::custom("slot count mismatch"));
+                }
+                Ok(out.into_boxed_slice())
+            }
+        }
+        deserializer.deserialize_seq(SlotsVisitor)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -318,10 +632,14 @@ pub fn compile_rules(raw: &str) -> CompiledRules {
 
 fn compile_rules_with_disabled(raw: &str, extra_disabled: &HashSet<Box<str>>) -> CompiledRules {
     let capacities = estimate_rule_capacities(raw);
-    let mut blocks = RuleSet::with_capacities(capacities.block_exact, capacities.block_suffix);
-    let mut allows = RuleSet::with_capacities(capacities.allow_exact, capacities.allow_suffix);
+    let mut blocks =
+        RuleSetBuilder::with_capacities(capacities.block_exact, capacities.block_suffix);
+    let mut allows =
+        RuleSetBuilder::with_capacities(capacities.allow_exact, capacities.allow_suffix);
     let mut summary = RuleSummary::default();
     let mut has_dnsrewrites = false;
+    let mut has_important_blocks = false;
+    let mut has_important_allows = false;
     let mut sources: Vec<Box<str>> = vec![DEFAULT_SOURCE.into()];
     let mut source_id: u16 = 0;
 
@@ -332,9 +650,13 @@ fn compile_rules_with_disabled(raw: &str, extra_disabled: &HashSet<Box<str>>) ->
             match parsed {
                 ParsedRule::Block(rule) => {
                     has_dnsrewrites |= rule.dnsrewrite.is_some();
+                    has_important_blocks |= rule.important;
                     blocks.insert(rule, source_id, false);
                 }
-                ParsedRule::Allow(rule) => allows.insert(rule, source_id, true),
+                ParsedRule::Allow(rule) => {
+                    has_important_allows |= rule.important;
+                    allows.insert(rule, source_id, true);
+                }
                 ParsedRule::Ignored(_) | ParsedRule::Disable => {}
             }
         }
@@ -343,12 +665,14 @@ fn compile_rules_with_disabled(raw: &str, extra_disabled: &HashSet<Box<str>>) ->
     let mut disabled = extra_disabled.clone();
     disabled.extend(own_disabled.into_iter().map(String::into_boxed_str));
     CompiledRules {
-        blocks,
-        allows,
+        blocks: blocks.finish(),
+        allows: allows.finish(),
         sources,
         summary,
         disabled,
         has_dnsrewrites,
+        has_important_blocks,
+        has_important_allows,
         base: None,
     }
 }
@@ -456,7 +780,11 @@ impl CompiledRules {
             disabled,
             base: _,
             has_dnsrewrites,
+            has_important_blocks,
+            has_important_allows,
         } = self;
+        let mut blocks_builder = RuleSetBuilder::from_rule_set(std::mem::take(blocks));
+        let mut allows_builder = RuleSetBuilder::from_rule_set(std::mem::take(allows));
         let default_id = intern_source(sources, DEFAULT_SOURCE);
         let mut source_id = default_id;
         scan_rules_with_disabled(custom, &*disabled, |event| match event {
@@ -466,13 +794,19 @@ impl CompiledRules {
                 match parsed {
                     ParsedRule::Block(rule) => {
                         *has_dnsrewrites |= rule.dnsrewrite.is_some();
-                        blocks.insert(rule, source_id, false);
+                        *has_important_blocks |= rule.important;
+                        blocks_builder.insert(rule, source_id, false);
                     }
-                    ParsedRule::Allow(rule) => allows.insert(rule, source_id, true),
+                    ParsedRule::Allow(rule) => {
+                        *has_important_allows |= rule.important;
+                        allows_builder.insert(rule, source_id, true);
+                    }
                     ParsedRule::Ignored(_) | ParsedRule::Disable => {}
                 }
             }
         });
+        *blocks = blocks_builder.finish();
+        *allows = allows_builder.finish();
     }
 
     /// 只编译自定义规则这一小层，并共享远程清单的数百万条索引。
@@ -545,15 +879,21 @@ fn blocking_match_layers(
     if let Some(rewrite) = rewrite_match_layers(layers, domain, qtype) {
         return Some(rewrite);
     }
-    if find_layered_match(layers, domain, qtype, true, true).is_some() {
+    if layers.iter().any(|layer| layer.has_important_allows)
+        && find_layered_match(layers, domain, qtype, true, true).is_some()
+    {
         return None;
     }
-    if let Some(block) = find_layered_match(layers, domain, qtype, true, false) {
+    if layers.iter().any(|layer| layer.has_important_blocks)
+        && let Some(block) = find_layered_match(layers, domain, qtype, true, false)
+    {
         let allow = find_layered_match(layers, domain, qtype, false, true);
         let important_overrode = allow.is_some();
         return Some(build_block_match(block, allow, important_overrode));
     }
-    if find_layered_match(layers, domain, qtype, false, true).is_some() {
+    if layers.iter().any(|layer| !layer.allows.is_empty())
+        && find_layered_match(layers, domain, qtype, false, true).is_some()
+    {
         return None;
     }
     find_layered_match(layers, domain, qtype, false, false)
@@ -574,11 +914,11 @@ fn rewrite_match_layers(layers: &[&CompiledRules], domain: &str, qtype: u16) -> 
             }
             for layer in layers.iter().filter(|layer| layer.has_dnsrewrites) {
                 let map = if exact {
-                    &layer.blocks.exact
+                    &layer.blocks.complex_exact
                 } else {
-                    &layer.blocks.suffix
+                    &layer.blocks.complex_suffix
                 };
-                if let Some(RuleEntry::Complex(rules)) = map.get(name) {
+                if let Some(rules) = map.get(name) {
                     for rule in rules.iter() {
                         if rule.dnsrewrite.is_some() && rule.matches(domain, qtype, rule.important)
                         {
@@ -682,12 +1022,7 @@ fn lookup_layers(
 ) -> Option<RuleCandidate> {
     for rules in layers {
         let rule_set = if allow { &rules.allows } else { &rules.blocks };
-        let entries = if exact {
-            &rule_set.exact
-        } else {
-            &rule_set.suffix
-        };
-        if let Some(matched) = lookup_entry(entries, lookup, query_domain, qtype, important) {
+        if let Some(matched) = rule_set.lookup(lookup, query_domain, qtype, important, exact) {
             return Some(RuleCandidate {
                 raw: matched.raw_text(allow),
                 source: rules.source_name(matched.source_id),
@@ -714,11 +1049,276 @@ fn build_block_match(
     }
 }
 
-impl RuleSet {
+impl CompactSimpleMap {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, key: &str) -> Option<(&str, SimpleRule)> {
+        if self.len == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let key_bytes = key.as_bytes();
+        let Ok(key_len) = u8::try_from(key_bytes.len()) else {
+            return None;
+        };
+        if key_len == 0 {
+            return None;
+        }
+        let cap = self.slots.len();
+        let mut idx = slot_index(hash_domain(key_bytes), cap);
+        loop {
+            let slot = self.slots[idx];
+            if slot.len == 0 {
+                return None;
+            }
+            if slot.len == key_len && slot.kind != PROMOTED_KIND {
+                let start = slot.offset as usize;
+                let end = start.saturating_add(usize::from(slot.len));
+                if self.arena.get(start..end) == Some(key_bytes) {
+                    let stored = std::str::from_utf8(&self.arena[start..end]).ok()?;
+                    let kind = SimpleKind::from_u8(slot.kind)?;
+                    return Some((
+                        stored,
+                        SimpleRule {
+                            source_id: slot.source_id,
+                            kind,
+                        },
+                    ));
+                }
+            }
+            idx += 1;
+            if idx == cap {
+                idx = 0;
+            }
+        }
+    }
+}
+
+struct CompactSimpleBuilder {
+    arena: Vec<u8>,
+    slots: Vec<CompactSimpleSlot>,
+    len: usize,
+    promoted: usize,
+}
+
+impl CompactSimpleBuilder {
+    fn with_capacity(estimated_entries: usize) -> Self {
+        if estimated_entries == 0 {
+            return Self {
+                arena: Vec::new(),
+                slots: Vec::new(),
+                len: 0,
+                promoted: 0,
+            };
+        }
+        let target_slots = Self::slots_for_entries(estimated_entries);
+        Self {
+            arena: Vec::with_capacity(estimated_entries.saturating_mul(18)),
+            slots: vec![CompactSimpleSlot::default(); target_slots],
+            len: 0,
+            promoted: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_map(map: CompactSimpleMap) -> Self {
+        Self {
+            arena: map.arena.into_vec(),
+            slots: map.slots.into_vec(),
+            len: map.len,
+            promoted: 0,
+        }
+    }
+
+    fn slots_for_entries(entries: usize) -> usize {
+        entries
+            .saturating_mul(4)
+            .div_ceil(3)
+            .saturating_add(1)
+            .max(4)
+    }
+
+    fn can_fit(&self, domain_len: usize) -> bool {
+        domain_len > 0
+            && domain_len <= usize::from(u8::MAX)
+            && self
+                .arena
+                .len()
+                .checked_add(domain_len)
+                .is_some_and(|next| next <= u32::MAX as usize)
+    }
+
+    fn ensure_capacity_for_insert(&mut self) {
+        if self.slots.is_empty() {
+            self.slots = vec![CompactSimpleSlot::default(); 8];
+            return;
+        }
+        let occupied = self.len.saturating_add(self.promoted).saturating_add(1);
+        if occupied.saturating_mul(4) > self.slots.len().saturating_mul(3) {
+            let next_entries = self.len.saturating_mul(2).max(8);
+            let next_cap = Self::slots_for_entries(next_entries);
+            self.rehash(next_cap);
+        }
+    }
+
+    fn rehash(&mut self, new_capacity: usize) {
+        let mut next_slots = vec![CompactSimpleSlot::default(); new_capacity.max(4)];
+        let cap = next_slots.len();
+        for slot in self.slots.drain(..) {
+            if slot.len == 0 || slot.kind == PROMOTED_KIND {
+                continue;
+            }
+            let start = slot.offset as usize;
+            let end = start + usize::from(slot.len);
+            let mut idx = slot_index(hash_domain(&self.arena[start..end]), cap);
+            while next_slots[idx].len != 0 {
+                idx += 1;
+                if idx == cap {
+                    idx = 0;
+                }
+            }
+            next_slots[idx] = slot;
+        }
+        self.slots = next_slots;
+        self.promoted = 0;
+    }
+
+    fn find_slot_index(&self, key_bytes: &[u8]) -> Option<usize> {
+        if self.len == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let Ok(key_len) = u8::try_from(key_bytes.len()) else {
+            return None;
+        };
+        if key_len == 0 {
+            return None;
+        }
+        let cap = self.slots.len();
+        let mut idx = slot_index(hash_domain(key_bytes), cap);
+        loop {
+            let slot = self.slots[idx];
+            if slot.len == 0 {
+                return None;
+            }
+            if slot.len == key_len && slot.kind != PROMOTED_KIND {
+                let start = slot.offset as usize;
+                let end = start + usize::from(slot.len);
+                if &self.arena[start..end] == key_bytes {
+                    return Some(idx);
+                }
+            }
+            idx += 1;
+            if idx == cap {
+                idx = 0;
+            }
+        }
+    }
+
+    fn contains(&self, domain: &str) -> bool {
+        self.find_slot_index(domain.as_bytes()).is_some()
+    }
+
+    fn promote(&mut self, domain: &str) -> Option<SimpleRule> {
+        let idx = self.find_slot_index(domain.as_bytes())?;
+        let slot = &mut self.slots[idx];
+        let kind = SimpleKind::from_u8(slot.kind)?;
+        let source_id = slot.source_id;
+        slot.kind = PROMOTED_KIND;
+        self.len -= 1;
+        self.promoted += 1;
+        Some(SimpleRule { source_id, kind })
+    }
+
+    fn insert_if_absent(&mut self, domain: &str, rule: SimpleRule) {
+        let key_bytes = domain.as_bytes();
+        let Ok(key_len) = u8::try_from(key_bytes.len()) else {
+            return;
+        };
+        if key_len == 0 {
+            return;
+        }
+        self.ensure_capacity_for_insert();
+        let cap = self.slots.len();
+        let mut idx = slot_index(hash_domain(key_bytes), cap);
+        loop {
+            let slot = self.slots[idx];
+            if slot.len == 0 {
+                let offset = self.arena.len() as u32;
+                self.arena.extend_from_slice(key_bytes);
+                self.slots[idx] = CompactSimpleSlot {
+                    offset,
+                    len: key_len,
+                    kind: rule.kind.to_u8(),
+                    source_id: rule.source_id,
+                };
+                self.len += 1;
+                return;
+            }
+            if slot.len == key_len && slot.kind != PROMOTED_KIND {
+                let start = slot.offset as usize;
+                let end = start + usize::from(slot.len);
+                if &self.arena[start..end] == key_bytes {
+                    return;
+                }
+            }
+            idx += 1;
+            if idx == cap {
+                idx = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> CompactSimpleMap {
+        if self.len == 0 {
+            return CompactSimpleMap::default();
+        }
+        // 多清单去重或预估偏高时，按实际去重条数收紧槽位数组，避免永久闲置数百万空槽。
+        let target_cap = Self::slots_for_entries(self.len);
+        if self.promoted > 0 || self.slots.len() > target_cap.saturating_add(target_cap / 8) {
+            self.rehash(target_cap);
+        }
+        self.arena.shrink_to_fit();
+        CompactSimpleMap {
+            arena: self.arena.into_boxed_slice(),
+            slots: self.slots.into_boxed_slice(),
+            len: self.len,
+        }
+    }
+}
+
+struct RuleSetBuilder {
+    simple_exact: CompactSimpleBuilder,
+    simple_suffix: CompactSimpleBuilder,
+    complex_exact: HashMap<Box<str>, Vec<ComplexRule>>,
+    complex_suffix: HashMap<Box<str>, Vec<ComplexRule>>,
+}
+
+impl RuleSetBuilder {
     fn with_capacities(exact: usize, suffix: usize) -> Self {
         Self {
-            exact: HashMap::with_capacity(exact),
-            suffix: HashMap::with_capacity(suffix),
+            simple_exact: CompactSimpleBuilder::with_capacity(exact),
+            simple_suffix: CompactSimpleBuilder::with_capacity(suffix),
+            complex_exact: HashMap::new(),
+            complex_suffix: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_rule_set(set: RuleSet) -> Self {
+        Self {
+            simple_exact: CompactSimpleBuilder::from_map(set.simple_exact),
+            simple_suffix: CompactSimpleBuilder::from_map(set.simple_suffix),
+            complex_exact: set
+                .complex_exact
+                .into_iter()
+                .map(|(key, list)| (key, list.into_vec()))
+                .collect(),
+            complex_suffix: set
+                .complex_suffix
+                .into_iter()
+                .map(|(key, list)| (key, list.into_vec()))
+                .collect(),
         }
     }
 
@@ -734,37 +1334,17 @@ impl RuleSet {
             dnsrewrite,
             canonical,
         } = rule;
-        let map = if include_subdomains {
-            &mut self.suffix
+        let (simple, complex) = if include_subdomains {
+            (&mut self.simple_suffix, &mut self.complex_suffix)
         } else {
-            &mut self.exact
+            (&mut self.simple_exact, &mut self.complex_exact)
         };
 
-        if let Some(entry) = map.get_mut(domain.as_ref()) {
-            // 匹配条件完全相同的规则永远只会命中先插入的一条（find 只取第一条），
-            // 多个清单间的重复规则在这里直接去重
-            if entry.covers_semantics(important, &query_types, &denyallow, &dnsrewrite) {
+        if let Some(rules) = complex.get_mut(domain.as_ref()) {
+            if complex_covers_semantics(rules, important, &query_types, &denyallow, &dnsrewrite) {
                 return;
             }
-            entry.push(
-                domain.as_ref(),
-                is_allow,
-                ComplexRule {
-                    raw: raw.into(),
-                    source_id,
-                    rule_type,
-                    important,
-                    query_types,
-                    denyallow: denyallow.into_boxed_slice(),
-                    dnsrewrite,
-                },
-            );
-            return;
-        }
-
-        let value = match canonical {
-            Some(kind) => RuleEntry::Simple(SimpleRule { source_id, kind }),
-            None => RuleEntry::Complex(Box::new([ComplexRule {
+            rules.push(ComplexRule {
                 raw: raw.into(),
                 source_id,
                 rule_type,
@@ -772,79 +1352,131 @@ impl RuleSet {
                 query_types,
                 denyallow: denyallow.into_boxed_slice(),
                 dnsrewrite,
-            }])),
+            });
+            return;
+        }
+
+        let is_plain_semantics = !important
+            && query_types == QueryTypes::Any
+            && denyallow.is_empty()
+            && dnsrewrite.is_none();
+
+        if let Some(kind) = canonical
+            && simple.can_fit(domain.len())
+        {
+            simple.insert_if_absent(domain.as_ref(), SimpleRule { source_id, kind });
+            return;
+        }
+
+        // 已有同域名规范规则且语义完全覆盖当前规则（如非规范写法的普通 hosts/域名行）时直接去重。
+        if is_plain_semantics && simple.contains(domain.as_ref()) {
+            return;
+        }
+
+        let incoming = ComplexRule {
+            raw: raw.into(),
+            source_id,
+            rule_type,
+            important,
+            query_types,
+            denyallow: denyallow.into_boxed_slice(),
+            dnsrewrite,
         };
-        map.insert(domain.into_owned().into_boxed_str(), value);
+        if let Some(existing_simple) = simple.promote(domain.as_ref()) {
+            let first = existing_simple.to_complex(domain.as_ref(), is_allow);
+            complex.insert(domain.into_owned().into_boxed_str(), vec![first, incoming]);
+        } else {
+            complex.insert(domain.into_owned().into_boxed_str(), vec![incoming]);
+        }
+    }
+
+    fn finish(self) -> RuleSet {
+        RuleSet {
+            simple_exact: self.simple_exact.finish(),
+            simple_suffix: self.simple_suffix.finish(),
+            complex_exact: self
+                .complex_exact
+                .into_iter()
+                .map(|(key, list)| (key, list.into_boxed_slice()))
+                .collect(),
+            complex_suffix: self
+                .complex_suffix
+                .into_iter()
+                .map(|(key, list)| (key, list.into_boxed_slice()))
+                .collect(),
+        }
     }
 }
 
-fn lookup_entry<'a>(
-    map: &'a HashMap<Box<str>, RuleEntry>,
-    key: &str,
-    query_domain: &str,
-    qtype: u16,
-    important: bool,
-) -> Option<MatchedRule<'a>> {
-    let (stored_key, entry) = map.get_key_value(key)?;
-    match entry {
-        RuleEntry::Simple(rule) => (!important).then(|| MatchedRule {
+impl RuleSet {
+    fn is_empty(&self) -> bool {
+        self.simple_exact.is_empty()
+            && self.simple_suffix.is_empty()
+            && self.complex_exact.is_empty()
+            && self.complex_suffix.is_empty()
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        key: &str,
+        query_domain: &str,
+        qtype: u16,
+        important: bool,
+        exact: bool,
+    ) -> Option<MatchedRule<'a>> {
+        // important 规则只会落在极小的 complex 表里，绝不触碰数十 MiB 的 simple 大表。
+        let complex = if exact {
+            &self.complex_exact
+        } else {
+            &self.complex_suffix
+        };
+        if !complex.is_empty()
+            && let Some((stored_key, rules)) = complex.get_key_value(key)
+        {
+            return rules
+                .iter()
+                .find(|rule| {
+                    rule.dnsrewrite.is_none() && rule.matches(query_domain, qtype, important)
+                })
+                .map(|rule| MatchedRule {
+                    domain: stored_key,
+                    source_id: rule.source_id,
+                    rule_type: rule.rule_type,
+                    raw: MatchedRaw::Stored(&rule.raw),
+                    dnsrewrite: rule.dnsrewrite.as_ref(),
+                });
+        }
+        if important {
+            return None;
+        }
+        let simple = if exact {
+            &self.simple_exact
+        } else {
+            &self.simple_suffix
+        };
+        simple.get(key).map(|(stored_key, rule)| MatchedRule {
             domain: stored_key,
             source_id: rule.source_id,
             rule_type: rule.kind.rule_type(),
             raw: MatchedRaw::Canonical(rule.kind),
             dnsrewrite: None,
-        }),
-        RuleEntry::Complex(rules) => rules
-            .iter()
-            .find(|rule| rule.dnsrewrite.is_none() && rule.matches(query_domain, qtype, important))
-            .map(|rule| MatchedRule {
-                domain: stored_key,
-                source_id: rule.source_id,
-                rule_type: rule.rule_type,
-                raw: MatchedRaw::Stored(&rule.raw),
-                dnsrewrite: rule.dnsrewrite.as_ref(),
-            }),
+        })
     }
 }
 
-impl RuleEntry {
-    /// 已有条目中是否存在匹配条件完全相同的规则；有则后续同语义规则永远不可能命中
-    fn covers_semantics(
-        &self,
-        important: bool,
-        query_types: &QueryTypes,
-        denyallow: &[Box<str>],
-        dnsrewrite: &Option<DnsRewriteAction>,
-    ) -> bool {
-        match self {
-            Self::Simple(_) => {
-                !important
-                    && *query_types == QueryTypes::Any
-                    && denyallow.is_empty()
-                    && dnsrewrite.is_none()
-            }
-            Self::Complex(rules) => rules.iter().any(|rule| {
-                rule.important == important
-                    && rule.query_types == *query_types
-                    && rule.denyallow.as_ref() == denyallow
-                    && rule.dnsrewrite == *dnsrewrite
-            }),
-        }
-    }
-
-    fn push(&mut self, domain: &str, is_allow: bool, rule: ComplexRule) {
-        match self {
-            Self::Simple(simple) => {
-                let first = simple.to_complex(domain, is_allow);
-                *self = Self::Complex(Box::new([first, rule]));
-            }
-            Self::Complex(rules) => {
-                let mut list = std::mem::take(rules).into_vec();
-                list.push(rule);
-                *rules = list.into_boxed_slice();
-            }
-        }
-    }
+fn complex_covers_semantics(
+    rules: &[ComplexRule],
+    important: bool,
+    query_types: &QueryTypes,
+    denyallow: &[Box<str>],
+    dnsrewrite: &Option<DnsRewriteAction>,
+) -> bool {
+    rules.iter().any(|rule| {
+        rule.important == important
+            && rule.query_types == *query_types
+            && rule.denyallow.as_ref() == denyallow
+            && rule.dnsrewrite == *dnsrewrite
+    })
 }
 
 impl SimpleRule {

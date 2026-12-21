@@ -1,4 +1,7 @@
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use tauri::{
     AppHandle, Emitter, Listener, Manager,
@@ -141,6 +144,24 @@ impl Navigation {
         }
     }
 }
+/// 记录主窗口当前是否对用户可见。Windows WebView2 下 `window.hide()` 不会可靠触发
+/// 前端 `document.hidden`，由 Rust 侧显式维护并通知前端暂停后台轮询。
+struct MainWindowVisibility(AtomicBool);
+
+pub fn is_main_window_visible(app: &AppHandle) -> bool {
+    app.try_state::<MainWindowVisibility>()
+        .is_none_or(|state| state.0.load(Ordering::Acquire))
+}
+
+pub fn set_main_window_visible(app: &AppHandle, visible: bool) {
+    let changed = app
+        .try_state::<MainWindowVisibility>()
+        .is_none_or(|state| state.0.swap(visible, Ordering::AcqRel) != visible);
+    if changed {
+        let _ = app.emit_to("main", "window-visibility-changed", visible);
+    }
+}
+
 pub(crate) fn page_loading(app: &AppHandle) {
     if let Some(nav) = app.try_state::<Mutex<Navigation>>()
         && let Ok(mut nav) = nav.lock()
@@ -186,8 +207,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .map(|(id, zh, _)| MenuItemBuilder::with_id(*id, *zh).build(app))
         .collect::<tauri::Result<Vec<_>>>()?;
     app.manage(Mutex::new(Navigation::default()));
+    app.manage(MainWindowVisibility(AtomicBool::new(true)));
     let handle = app.clone();
     app.listen("ui-ready", move |_| {
+        let visible = is_main_window_visible(&handle);
+        let _ = handle.emit_to("main", "window-visibility-changed", visible);
         let nav = handle.state::<Mutex<Navigation>>();
         if let Ok(mut nav) = nav.lock() {
             nav.ready = true;
@@ -348,6 +372,8 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+        set_main_window_visible(app, true);
+        crate::desktop::health::notify(app);
     }
 }
 

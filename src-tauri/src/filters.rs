@@ -34,6 +34,9 @@ const BYTES_PER_MIB: u64 = 1024 * 1024;
 const FILTER_DOWNLOAD_CONCURRENCY: usize = 3;
 const FILTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FILTER_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// 至少有一个清单真正到期时，将未来 30 分钟内即将到期的清单合并进同一轮更新，
+/// 避免多个清单错峰到期导致每周期反复触发数次全量规则重编译与写盘。
+const FILTER_DUE_COALESCE_WINDOW_SECONDS: u64 = 30 * 60;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FilterUpdateReport {
@@ -94,11 +97,18 @@ where
     P: FnMut(FilterUpdateProgress),
 {
     let interval_seconds = u64::from(config.filter_update_interval_hours) * 3600;
+    let has_any_due = has_due_filters(config, now);
+    let effective_now = if has_any_due {
+        let coalesce = FILTER_DUE_COALESCE_WINDOW_SECONDS.min(interval_seconds / 4);
+        now.saturating_add(coalesce)
+    } else {
+        now
+    };
     update_matching_filters(
         data_dir,
         config,
         "没有到期的远程清单",
-        |filter| is_filter_due(filter, now, interval_seconds),
+        |filter| has_any_due && is_filter_due(filter, effective_now, interval_seconds),
         cancelled,
         on_progress,
     )
@@ -330,44 +340,115 @@ fn public_filter_ip(ip: IpAddr) -> bool {
 struct FilterDownloader {
     client: reqwest::Client,
     direct: bool,
+    fallback_direct: Option<reqwest::Client>,
+    system_proxy_unreachable: AtomicBool,
     allow_http: bool,
+}
+
+enum DownloadError {
+    ProxyConnect {
+        message: String,
+        endpoint_dead: bool,
+    },
+    Other(String),
+}
+
+impl DownloadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::ProxyConnect { message, .. } | Self::Other(message) => message,
+        }
+    }
+}
+
+fn build_filter_http_client(
+    builder: reqwest::ClientBuilder,
+    proxy: Option<&str>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(FILTER_CONNECT_TIMEOUT)
+        .user_agent(concat!("DnsBlackhole/", env!("CARGO_PKG_VERSION")));
+    if let Some(proxy_url) = proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy_url).map_err(|e| format!("创建过滤器下载代理失败：{e}"))?,
+        );
+    } else {
+        builder = builder.dns_resolver(std::sync::Arc::new(PublicFilterResolver));
+    }
+    builder
+        .build()
+        .map_err(|e| format!("创建下载客户端失败：{e}"))
+}
+
+fn is_system_proxy_connect_error(error: &reqwest::Error) -> bool {
+    error.status().is_none() && (error.is_connect() || error.is_timeout())
+}
+
+fn is_proxy_endpoint_dead(error: &reqwest::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(io_err) = current.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+            )
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    error.is_connect() && error.is_timeout()
 }
 
 impl FilterDownloader {
     fn new(config: &AppConfig, builder: reqwest::ClientBuilder) -> Result<Self, String> {
+        Self::new_with_fallback_builder(config, builder, reqwest::Client::builder())
+    }
+
+    fn new_with_fallback_builder(
+        config: &AppConfig,
+        builder: reqwest::ClientBuilder,
+        fallback_builder: reqwest::ClientBuilder,
+    ) -> Result<Self, String> {
         let proxy = match config.filter_proxy_mode {
             FilterProxyMode::Direct => "",
             FilterProxyMode::System => config.filter_system_proxy_url.trim(),
             FilterProxyMode::Custom => config.filter_proxy_url.trim(),
         };
         let direct = proxy.is_empty();
-        let mut builder = builder
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(FILTER_CONNECT_TIMEOUT)
-            .user_agent(concat!("DnsBlackhole/", env!("CARGO_PKG_VERSION")));
-        if direct {
-            builder = builder.dns_resolver(std::sync::Arc::new(PublicFilterResolver));
+        let client = build_filter_http_client(builder, (!direct).then_some(proxy))?;
+        // 后台系统服务无法实时感知桌面端用户关闭系统代理；仅在“跟随系统代理”模式下
+        // 预建带同等公网 SSRF 防护的直连兜底客户端，显式“自定义代理”绝不静默绕过。
+        let fallback_direct = if config.filter_proxy_mode == FilterProxyMode::System && !direct {
+            Some(build_filter_http_client(fallback_builder, None)?)
         } else {
-            builder = builder.proxy(
-                reqwest::Proxy::all(proxy).map_err(|e| format!("创建过滤器下载代理失败：{e}"))?,
-            );
-        }
+            None
+        };
         Ok(Self {
-            client: builder
-                .build()
-                .map_err(|e| format!("创建下载客户端失败：{e}"))?,
+            client,
             direct,
+            fallback_direct,
+            system_proxy_unreachable: AtomicBool::new(false),
             allow_http: config.allow_insecure_http,
         })
     }
 
+    #[cfg(test)]
     fn validate_target(&self, url: &Url) -> Result<(), String> {
+        self.validate_target_with_mode(url, self.direct)
+    }
+
+    fn validate_target_with_mode(&self, url: &Url, direct: bool) -> Result<(), String> {
         if !(url.scheme() == "https" || self.allow_http && url.scheme() == "http") {
             return Err("清单目标协议不受允许".into());
         }
         let host = url.host_str().ok_or("清单地址缺少主机名")?;
-        if self.direct
+        if direct
             && let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
             && !public_filter_ip(ip)
         {
@@ -382,47 +463,105 @@ impl FilterDownloader {
         max_bytes: u64,
         cancelled: &AtomicBool,
     ) -> Result<String, String> {
-        let mut url = Url::parse(raw.trim()).map_err(|e| format!("清单地址无效：{e}"))?;
-        for hop in 0..=MAX_REDIRECTS {
-            self.validate_target(&url)?;
-            let mut response = self
-                .client
-                .get(url.clone())
-                .send()
+        if let Some(fallback) = self.fallback_direct.as_ref()
+            && self.system_proxy_unreachable.load(Ordering::Acquire)
+        {
+            return self
+                .download_with_client(fallback, true, raw, max_bytes, cancelled)
                 .await
-                .map_err(|e| format!("下载失败：{e}"))?;
+                .map_err(DownloadError::into_message);
+        }
+
+        match self
+            .download_with_client(&self.client, self.direct, raw, max_bytes, cancelled)
+            .await
+        {
+            Ok(content) => Ok(content),
+            Err(DownloadError::ProxyConnect {
+                message: proxy_error,
+                endpoint_dead,
+            }) => {
+                let Some(fallback) = self.fallback_direct.as_ref() else {
+                    return Err(proxy_error);
+                };
+                if endpoint_dead {
+                    self.system_proxy_unreachable.store(true, Ordering::Release);
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("清单下载已取消".into());
+                }
+                self.download_with_client(fallback, true, raw, max_bytes, cancelled)
+                    .await
+                    .map_err(|direct_error| {
+                        format!(
+                            "系统代理连接失败（{proxy_error}），自动回退直连仍失败：{}",
+                            direct_error.into_message()
+                        )
+                    })
+            }
+            Err(DownloadError::Other(message)) => Err(message),
+        }
+    }
+
+    async fn download_with_client(
+        &self,
+        client: &reqwest::Client,
+        direct: bool,
+        raw: &str,
+        max_bytes: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<String, DownloadError> {
+        let mut url = Url::parse(raw.trim())
+            .map_err(|e| DownloadError::Other(format!("清单地址无效：{e}")))?;
+        for hop in 0..=MAX_REDIRECTS {
+            self.validate_target_with_mode(&url, direct)
+                .map_err(DownloadError::Other)?;
+            let mut response = client.get(url.clone()).send().await.map_err(|e| {
+                let message = format!("下载失败：{e}");
+                if !direct && is_system_proxy_connect_error(&e) {
+                    DownloadError::ProxyConnect {
+                        message,
+                        endpoint_dead: is_proxy_endpoint_dead(&e),
+                    }
+                } else {
+                    DownloadError::Other(message)
+                }
+            })?;
             if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if hop == MAX_REDIRECTS {
-                    return Err("清单重定向超过 5 次".into());
+                    return Err(DownloadError::Other("清单重定向超过 5 次".into()));
                 }
                 let location = response
                     .headers()
                     .get(LOCATION)
                     .and_then(|v| v.to_str().ok())
-                    .ok_or("清单重定向缺少有效 Location")?;
+                    .ok_or_else(|| DownloadError::Other("清单重定向缺少有效 Location".into()))?;
                 url = url
                     .join(location)
-                    .map_err(|e| format!("清单重定向地址无效：{e}"))?;
+                    .map_err(|e| DownloadError::Other(format!("清单重定向地址无效：{e}")))?;
                 continue;
             }
             if !response.status().is_success() {
-                return Err(format!("清单服务器返回错误：{}", response.status()));
+                return Err(DownloadError::Other(format!(
+                    "清单服务器返回错误：{}",
+                    response.status()
+                )));
             }
-            validate_filter_response_headers(&response, max_bytes)?;
+            validate_filter_response_headers(&response, max_bytes).map_err(DownloadError::Other)?;
             let mut content = Vec::new();
             while let Some(chunk) = response
                 .chunk()
                 .await
-                .map_err(|e| format!("读取清单内容失败：{e}"))?
+                .map_err(|e| DownloadError::Other(format!("读取清单内容失败：{e}")))?
             {
                 if cancelled.load(Ordering::Acquire) {
-                    return Err("清单下载已取消".into());
+                    return Err(DownloadError::Other("清单下载已取消".into()));
                 }
                 if (content.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
-                    return Err(format!(
+                    return Err(DownloadError::Other(format!(
                         "清单解压后大小超过限制 {} MB",
                         bytes_to_mb_ceil(max_bytes)
-                    ));
+                    )));
                 }
                 content.extend_from_slice(&chunk);
             }
@@ -846,5 +985,170 @@ mod tests {
 
         config.filters[0].last_updated = Some(now - 6 * 3600);
         assert!(has_due_filters(&config, now));
+    }
+
+    #[test]
+    fn due_update_coalesces_nearly_due_filters_only_when_one_is_actually_due() {
+        let now = 200_000;
+        let interval = 6 * 3600;
+        let coalesce = super::FILTER_DUE_COALESCE_WINDOW_SECONDS.min(interval / 4);
+        let mut due = filter_with("due", true);
+        due.last_updated = Some(now - interval);
+        let mut soon = filter_with("soon", true);
+        soon.last_updated = Some(now - interval + 15 * 60);
+        let mut fresh = filter_with("fresh", true);
+        fresh.last_updated = Some(now - 3600);
+
+        // 没有任何清单严格到期时，即将到期的清单不应提前触发。
+        let not_ready = AppConfig {
+            filter_update_interval_hours: 6,
+            filters: vec![soon.clone(), fresh.clone()],
+            ..AppConfig::default()
+        };
+        assert!(!has_due_filters(&not_ready, now));
+
+        // 只要有一份严格到期，30 分钟内即将到期的清单会被合并进同一批，远未到期的保持不动。
+        let ready = AppConfig {
+            filter_update_interval_hours: 6,
+            filters: vec![due, soon, fresh],
+            ..AppConfig::default()
+        };
+        assert!(has_due_filters(&ready, now));
+        let jobs = collect_download_jobs(&ready, |filter| {
+            is_filter_due(filter, now.saturating_add(coalesce), interval)
+        });
+        assert_eq!(
+            jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            vec!["due", "soon"]
+        );
+    }
+
+    #[test]
+    fn system_proxy_falls_back_to_direct_when_proxy_is_unreachable() {
+        use std::{
+            io::Write,
+            net::TcpListener,
+            sync::atomic::{AtomicBool, Ordering},
+            thread,
+        };
+
+        // 占用再立刻释放端口以得到未监听的回环代理地址。
+        let dead_proxy_addr = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = target_listener.accept().unwrap();
+                read_headers(&stream);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\n||ad.test^",
+                    )
+                    .unwrap();
+            }
+        });
+
+        let config = AppConfig {
+            allow_insecure_http: true,
+            filter_proxy_mode: crate::config::FilterProxyMode::System,
+            filter_system_proxy_url: format!("http://{dead_proxy_addr}"),
+            ..Default::default()
+        };
+        let downloader = super::FilterDownloader::new_with_fallback_builder(
+            &config,
+            reqwest::Client::builder(),
+            reqwest::Client::builder().resolve("fixture.test", target_addr),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let url = format!("http://fixture.test:{}/list.txt", target_addr.port());
+
+        let first = runtime
+            .block_on(downloader.download(&url, 1024, &AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(first, "||ad.test^");
+        assert!(
+            downloader.system_proxy_unreachable.load(Ordering::Acquire),
+            "首次确认系统代理不可达后，同批后续请求应跳过失效代理直接走兜底直连"
+        );
+
+        let second = runtime
+            .block_on(downloader.download(&url, 1024, &AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(second, "||ad.test^");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn custom_proxy_does_not_bypass_to_direct_when_unreachable() {
+        use std::{net::TcpListener, sync::atomic::AtomicBool};
+
+        let dead_proxy_addr = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+
+        let config = AppConfig {
+            allow_insecure_http: true,
+            filter_proxy_mode: crate::config::FilterProxyMode::Custom,
+            filter_proxy_url: format!("http://{dead_proxy_addr}"),
+            ..Default::default()
+        };
+        let downloader = super::FilterDownloader::new_with_fallback_builder(
+            &config,
+            reqwest::Client::builder(),
+            reqwest::Client::builder().resolve("fixture.test", target_addr),
+        )
+        .unwrap();
+        assert!(downloader.fallback_direct.is_none());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let url = format!("http://fixture.test:{}/list.txt", target_addr.port());
+        let error = runtime
+            .block_on(downloader.download(&url, 1024, &AtomicBool::new(false)))
+            .unwrap_err();
+        assert!(error.contains("下载失败"), "{error}");
+        assert_eq!(
+            target_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn custom_proxy_accepts_socks5_and_socks5h_schemes() {
+        for proxy in [
+            "socks5://127.0.0.1:7897",
+            "socks5h://127.0.0.1:7897",
+            "http://127.0.0.1:7897",
+            "https://proxy.example:8443",
+        ] {
+            let config = AppConfig {
+                filter_proxy_mode: crate::config::FilterProxyMode::Custom,
+                filter_proxy_url: proxy.to_string(),
+                ..Default::default()
+            };
+            config.validate().unwrap_or_else(|e| panic!("{proxy}: {e}"));
+            super::FilterDownloader::new(&config, reqwest::Client::builder())
+                .unwrap_or_else(|e| panic!("{proxy}: {e}"));
+        }
+
+        let invalid = AppConfig {
+            filter_proxy_mode: crate::config::FilterProxyMode::Custom,
+            filter_proxy_url: "ftp://127.0.0.1:21".to_string(),
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 }

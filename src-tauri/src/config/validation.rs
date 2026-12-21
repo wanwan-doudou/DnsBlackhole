@@ -133,8 +133,10 @@ fn validate_filter_proxy(config: &AppConfig) -> Result<(), String> {
 
     let parsed = reqwest::Url::parse(proxy_url)
         .map_err(|error| format!("过滤器下载代理地址无效：{error}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err("过滤器下载代理必须是有效的 HTTP 或 HTTPS 地址".into());
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
+        || parsed.host_str().is_none()
+    {
+        return Err("过滤器下载代理必须是有效的 HTTP、HTTPS 或 SOCKS5 地址".into());
     }
     Ok(())
 }

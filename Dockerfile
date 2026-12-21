@@ -1,6 +1,6 @@
-ARG NODE_IMAGE=node:26.13.1-bookworm-slim
-ARG RUST_IMAGE=rust:1.100.0-bookworm
-ARG RUNTIME_IMAGE=debian:bookworm-slim
+ARG NODE_IMAGE=node:26.15.1-trixie-slim
+ARG RUST_IMAGE=rust:1.100.1-trixie
+ARG RUNTIME_IMAGE=debian:trixie-slim
 
 FROM ${NODE_IMAGE} AS web-builder
 WORKDIR /build

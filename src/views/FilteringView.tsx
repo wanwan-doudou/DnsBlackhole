@@ -19,13 +19,20 @@ import {
   getFilterUpdateProgress,
   updateFilters,
 } from "../api";
+import { FilterProxyFields } from "../components/FilterProxyFields";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow, Switch } from "../components/Switch";
 import { formatCount, formatTime } from "../format";
 import { useI18n } from "../i18n";
 import { appendDnsRewrite, parseDnsRewrites, removeDnsRewriteAt } from "../rewrites-model";
 import { useApp } from "../store/AppContext";
-import type { FilterPresetItem, FilterSubscription, FilterUpdateProgress, RuleAnalysis } from "../types";
+import type {
+  FilterPresetItem,
+  FilterProxyMode,
+  FilterSubscription,
+  FilterUpdateProgress,
+  RuleAnalysis,
+} from "../types";
 
 export function FilteringView() {
   const { t } = useI18n();
@@ -33,6 +40,7 @@ export function FilteringView() {
     isDesktop,
     config,
     presets,
+    detectedSystemProxy,
     filteringTab,
     navigate,
     updateConfig,
@@ -420,6 +428,24 @@ export function FilteringView() {
               </div>
             </div>
           )}
+
+          <FilterProxyFields
+            layout="inline"
+            mode={config.filter_proxy_mode}
+            proxyUrl={config.filter_proxy_url}
+            cachedSystemProxy={config.filter_system_proxy_url}
+            detectedSystemProxy={detectedSystemProxy}
+            isDesktop={isDesktop}
+            onModeChange={(val: FilterProxyMode) =>
+              updateConfig((prev) => ({
+                ...prev,
+                filter_proxy_mode: val,
+                filter_system_proxy_url:
+                  val === "system" ? (detectedSystemProxy ?? prev.filter_system_proxy_url) : prev.filter_system_proxy_url,
+              }))
+            }
+            onProxyUrlChange={(url) => updateConfig((prev) => ({ ...prev, filter_proxy_url: url }))}
+          />
 
           <div className="data-table-wrap" id="filters_body">
             <table className="data-table">

@@ -2,7 +2,7 @@
 
 Docker 镜像封装 Server 版 headless binary 和同一套内嵌 Web 管理后台。容器只运行一个固定 uid/gid `10001:10001` 的非 root 进程，不使用 `privileged` 或 `NET_ADMIN`。官方镜像发布在 `ghcr.io/wanwan-doudou/dnsblackhole`。
 
-镜像基底是 `debian:bookworm-slim`，与宿主发行版无关：任意能跑 Docker 的 amd64 Linux 都可以部署。Ubuntu 26.04 amd64 是发布前的构建与验收基线，不是运行要求。
+镜像基底是 `debian:trixie-slim`，与宿主发行版无关：任意能跑 Docker 的 amd64 Linux 都可以部署。Ubuntu 26.04 amd64 是发布前的构建与验收基线，不是运行要求。
 
 ## 不用 clone 仓库的部署方式
 

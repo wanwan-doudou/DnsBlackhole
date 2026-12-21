@@ -1,5 +1,6 @@
 import {
   Activity,
+  Download,
   Eraser,
   FileSearch,
   Filter,
@@ -43,6 +44,8 @@ export function CommandPalette() {
     handleResumeProtection,
     handleClearDnsCache,
     refreshAll,
+    isDesktop,
+    checkForAppUpdate,
   } = useApp();
 
   const [query, setQuery] = useState("");
@@ -102,6 +105,17 @@ export function CommandPalette() {
       });
     }
 
+    if (isDesktop) {
+      list.push({
+        id: "act-check-update",
+        label: t("检查软件更新"),
+        hint: t("更新"),
+        keywords: "update check version release 更新 检查 新版本",
+        icon: Download,
+        run: () => void checkForAppUpdate("manual"),
+      });
+    }
+
     list.push({
       id: "act-theme",
       label: themePreference === "dark" ? t("切换到浅色主题") : t("切换到深色主题"),
@@ -123,9 +137,11 @@ export function CommandPalette() {
     );
   }, [
     changeTheme,
+    checkForAppUpdate,
     handleClearDnsCache,
     handlePauseProtection,
     handleResumeProtection,
+    isDesktop,
     isPaused,
     isRunning,
     navigate,

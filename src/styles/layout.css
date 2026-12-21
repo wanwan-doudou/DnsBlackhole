@@ -175,6 +175,11 @@
   color: var(--warning-text);
 }
 
+.sidebar-nav-badge.accent {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
 .sidebar-footer {
   display: flex;
   flex-direction: column;

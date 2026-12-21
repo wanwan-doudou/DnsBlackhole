@@ -14,7 +14,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{
     config::AppConfig,
-    database::{Database, QueryPersistenceEntry},
+    database::{Database, PendingStatisticsBatch, QueryPersistenceEntry},
 };
 
 use super::{
@@ -24,14 +24,14 @@ use super::{
     protocol::MAX_DNS_PACKET_SIZE,
     security_events::SecurityEventWriter,
     stats::{
-        DnsStats, record_error, record_tcp_connection_rejected, record_worker_queue_drop,
-        reset_stats,
+        DnsStats, current_second, record_error, record_tcp_connection_rejected,
+        record_worker_queue_drop, reset_stats,
     },
     upstream::build_runtime_upstreams_with_dnssec,
     upstream_routes::UpstreamRoutes,
     worker::{
-        DnsResponseTarget, DnsWorkItem, DnsWorkerContext, PENDING_QUERY_SHARDS, PendingQueries,
-        dns_worker_loop,
+        DnsResponseTarget, DnsWorkItem, DnsWorkQueue, DnsWorkerContext, PENDING_QUERY_SHARDS,
+        PendingQueries, WorkQueuePushError, dns_worker_loop,
     },
 };
 
@@ -39,7 +39,8 @@ use super::{
 use super::filter_runtime::build_filter_runtime;
 
 const UDP_READ_TIMEOUT: Duration = Duration::from_millis(500);
-const TCP_ACCEPT_SLEEP: Duration = Duration::from_millis(10);
+const TCP_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const TCP_WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 const TCP_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,9 +52,13 @@ const UDP_SOCKET_BUFFER_SIZE: usize = 1024 * 1024;
 const DNS_WORK_QUEUE_CAPACITY: usize = 8192;
 const QUERY_LOG_QUEUE_CAPACITY: usize = 16384;
 const QUERY_LOG_BATCH_SIZE: usize = 512;
-const QUERY_LOG_BATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
+// 800ms 攒批可在低频日常流量（如 ~10 QPS）下把查询日志与 FTS5 事务频率降低 ~8 倍，
+// 同时保证日志 1 秒内可见；统计表则进一步在内存中跨批聚合 5 秒再落盘，避免高频写放大。
+const QUERY_LOG_BATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(800);
+const STATS_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const STATS_FLUSH_MAX_KEYS: usize = 512;
 const DNS_MIN_WORKERS: usize = 4;
-const DNS_MAX_WORKERS: usize = 32;
+const DNS_MAX_WORKERS: usize = 16;
 const DNS_CACHE_SHARDS: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -71,15 +76,18 @@ impl ClearQueryData {
     }
 }
 
-// 热路径上的每个查询直接存入有界队列，避免为低频的清库消息给每个查询增加堆分配。
+// 热路径上的每个查询直接存入有界队列，避免为低频的控制消息给每个查询增加堆分配。
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum QueryWriteMessage {
     Event(QueryPersistenceEntry),
     Clear(ClearQueryData, mpsc::Sender<Result<(), String>>),
+    Flush(mpsc::Sender<Result<(), String>>),
 }
 
 pub struct DnsServer {
     workers: std::sync::Weak<DnsWorkerContext>,
+    work_queue: Arc<DnsWorkQueue>,
+    tcp_wake_addrs: Vec<SocketAddr>,
     persistence_sender: Option<mpsc::SyncSender<QueryWriteMessage>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -234,28 +242,30 @@ impl DnsServer {
         });
 
         let worker_count = dns_worker_count();
-        let worker_queue_capacity = dns_worker_queue_capacity(worker_count);
-        let mut work_senders = Vec::with_capacity(worker_count);
+        let work_queue = Arc::new(DnsWorkQueue::new(DNS_WORK_QUEUE_CAPACITY));
         for _ in 0..worker_count {
-            let (work_sender, work_receiver) = mpsc::sync_channel(worker_queue_capacity);
-            work_senders.push(work_sender);
+            let worker_queue = Arc::clone(&work_queue);
             let worker_context = Arc::clone(&worker_context);
             let worker_stop = Arc::clone(&stop);
             threads.push(thread::spawn(move || {
-                dns_worker_loop(work_receiver, worker_context, worker_stop);
+                dns_worker_loop(worker_queue, worker_context, worker_stop);
             }));
         }
 
         let active_tcp_connections = Arc::new(AtomicUsize::new(0));
+        let mut tcp_wake_addrs = Vec::with_capacity(listeners.len());
         for listener in listeners {
-            let tcp_work_senders = work_senders.clone();
+            if let Ok(local_addr) = listener.tcp.local_addr() {
+                tcp_wake_addrs.push(tcp_wake_address(local_addr));
+            }
+            let tcp_work_queue = Arc::clone(&work_queue);
             let tcp_stats = Arc::clone(&stats);
             let tcp_stop = Arc::clone(&stop);
             let active_tcp_connections = Arc::clone(&active_tcp_connections);
             threads.push(thread::spawn(move || {
                 serve_tcp(
                     listener.tcp,
-                    tcp_work_senders,
+                    tcp_work_queue,
                     tcp_stats,
                     tcp_stop,
                     active_tcp_connections,
@@ -264,14 +274,9 @@ impl DnsServer {
 
             let listener_stats = Arc::clone(&stats);
             let listener_stop = Arc::clone(&stop);
-            let udp_work_senders = work_senders.clone();
+            let udp_work_queue = Arc::clone(&work_queue);
             threads.push(thread::spawn(move || {
-                serve_udp(
-                    listener.udp,
-                    udp_work_senders,
-                    listener_stats,
-                    listener_stop,
-                );
+                serve_udp(listener.udp, udp_work_queue, listener_stats, listener_stop);
             }));
         }
         if let Some(thread) = query_log_thread {
@@ -280,6 +285,8 @@ impl DnsServer {
 
         let server = Self {
             workers: Arc::downgrade(&worker_context),
+            work_queue,
+            tcp_wake_addrs,
             persistence_sender,
             stop,
             threads,
@@ -303,6 +310,20 @@ impl DnsServer {
         let (reply, result) = mpsc::channel();
         sender
             .send(QueryWriteMessage::Clear(target, reply))
+            .map_err(|_| "查询数据写入队列已关闭".to_string())?;
+        result
+            .recv()
+            .map_err(|_| "查询数据写入线程已退出".to_string())?
+    }
+
+    /// 主动冲刷内存里尚未落盘的日志和统计缓冲，供用户手动刷新或强制重读统计前调用。
+    pub(crate) fn flush_persisted(&self) -> Result<(), String> {
+        let Some(sender) = &self.persistence_sender else {
+            return Ok(());
+        };
+        let (reply, result) = mpsc::channel();
+        sender
+            .send(QueryWriteMessage::Flush(reply))
             .map_err(|_| "查询数据写入队列已关闭".to_string())?;
         result
             .recv()
@@ -352,7 +373,11 @@ impl DnsServer {
     }
 
     pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self.work_queue.close();
+        for addr in &self.tcp_wake_addrs {
+            let _ = TcpStream::connect_timeout(addr, TCP_WAKE_CONNECT_TIMEOUT);
+        }
         self.persistence_sender.take();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -377,8 +402,6 @@ fn bind_listener_pair(addr: SocketAddr, ipv6_only: bool) -> Result<ListenerPair,
 
     let tcp = bind_tcp_listener(addr, ipv6_only)
         .map_err(|error| format!("监听 TCP {addr} 失败：{error}"))?;
-    tcp.set_nonblocking(true)
-        .map_err(|error| format!("设置 TCP DNS 非阻塞监听失败：{error}"))?;
 
     Ok(ListenerPair {
         udp: Arc::new(udp),
@@ -476,16 +499,26 @@ fn configure_windows_udp_listener_socket(_socket: &UdpSocket) -> Result<(), Stri
 
 fn dns_worker_count() -> usize {
     thread::available_parallelism()
-        .map(|count| count.get().saturating_mul(2))
+        .map(|count| count.get())
         .unwrap_or(DNS_MIN_WORKERS)
         .clamp(DNS_MIN_WORKERS, DNS_MAX_WORKERS)
 }
 
-fn dns_worker_queue_capacity(worker_count: usize) -> usize {
-    DNS_WORK_QUEUE_CAPACITY
-        .checked_div(worker_count.max(1))
-        .unwrap_or(DNS_WORK_QUEUE_CAPACITY)
-        .max(1)
+fn tcp_wake_address(listen_addr: SocketAddr) -> SocketAddr {
+    match listen_addr {
+        SocketAddr::V4(addr) if addr.ip().is_unspecified() => {
+            SocketAddr::from(([127, 0, 0, 1], addr.port()))
+        }
+        SocketAddr::V6(addr) if addr.ip().is_unspecified() => {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], addr.port()))
+        }
+        other => other,
+    }
+}
+
+enum WriterBarrier {
+    Clear(ClearQueryData, mpsc::Sender<Result<(), String>>),
+    Flush(mpsc::Sender<Result<(), String>>),
 }
 
 fn spawn_query_log_writer(
@@ -498,51 +531,143 @@ fn spawn_query_log_writer(
 fn run_query_log_writer(
     database: Arc<Database>,
     receiver: mpsc::Receiver<QueryWriteMessage>,
+    observe_flush: impl FnMut(usize, Duration),
+) {
+    run_query_log_writer_with_intervals(
+        database,
+        receiver,
+        QUERY_LOG_BATCH_WAIT_TIMEOUT,
+        STATS_FLUSH_INTERVAL,
+        observe_flush,
+    );
+}
+
+fn run_query_log_writer_with_intervals(
+    database: Arc<Database>,
+    receiver: mpsc::Receiver<QueryWriteMessage>,
+    batch_wait_timeout: Duration,
+    stats_flush_interval: Duration,
     mut observe_flush: impl FnMut(usize, Duration),
 ) {
     let mut batch = Vec::with_capacity(QUERY_LOG_BATCH_SIZE);
+    let mut pending_stats = PendingStatisticsBatch::default();
+    let mut stats_dirty_since: Option<Instant> = None;
 
-    while let Ok(first) = receiver.recv() {
+    loop {
+        let first = match stats_dirty_since {
+            None => match receiver.recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+            Some(dirty_since) => {
+                let remaining = stats_flush_interval.saturating_sub(dirty_since.elapsed());
+                match receiver.recv_timeout(remaining) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(error) = database.insert_query_batch(
+                            &[],
+                            Some(&mut pending_stats),
+                            current_second(),
+                        ) {
+                            eprintln!("{error}");
+                        } else {
+                            stats_dirty_since = None;
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        };
+
         let started = Instant::now();
-        let deadline = started + QUERY_LOG_BATCH_WAIT_TIMEOUT;
+        let deadline = started + batch_wait_timeout;
         let mut message = first;
+        let mut disconnected = false;
         let barrier = loop {
             match message {
                 QueryWriteMessage::Event(entry) => batch.push(entry),
-                QueryWriteMessage::Clear(target, reply) => break Some((target, reply)),
+                QueryWriteMessage::Clear(target, reply) => {
+                    break Some(WriterBarrier::Clear(target, reply));
+                }
+                QueryWriteMessage::Flush(reply) => {
+                    break Some(WriterBarrier::Flush(reply));
+                }
             }
             if batch.len() == QUERY_LOG_BATCH_SIZE || Instant::now() >= deadline {
                 break None;
             }
             match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(next) => message = next,
-                Err(_) => break None,
+                Err(mpsc::RecvTimeoutError::Timeout) => break None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    disconnected = true;
+                    break None;
+                }
             }
         };
-        let result = database.insert_query_events(&batch);
+
+        let now_sec = current_second();
+        let was_empty = pending_stats.is_empty();
+        pending_stats.accumulate(&batch, now_sec);
+        if was_empty && !pending_stats.is_empty() {
+            stats_dirty_since = Some(Instant::now());
+        }
+        let should_flush_stats = !pending_stats.is_empty()
+            && (barrier.is_some()
+                || disconnected
+                || pending_stats.key_count() >= STATS_FLUSH_MAX_KEYS
+                || stats_dirty_since
+                    .is_some_and(|dirty_since| dirty_since.elapsed() >= stats_flush_interval));
+
+        let result = database.insert_query_batch(
+            &batch,
+            should_flush_stats.then_some(&mut pending_stats),
+            now_sec,
+        );
+        if result.is_ok() && should_flush_stats {
+            stats_dirty_since = None;
+        }
         if !batch.is_empty() {
             observe_flush(batch.len(), started.elapsed());
             batch.clear();
         }
-        if let Some((target, reply)) = barrier {
-            // 旧批次、删除和下一批写入在同一消费者上依次执行。
-            let _ = reply.send(result.and_then(|()| target.clear(&database)));
-        } else if let Err(error) = result {
-            eprintln!("{error}");
+        match barrier {
+            Some(WriterBarrier::Clear(target, reply)) => {
+                // 旧批次（含已缓冲统计）、删除和下一批写入在同一消费者上依次执行。
+                let _ = reply.send(result.and_then(|()| target.clear(&database)));
+            }
+            Some(WriterBarrier::Flush(reply)) => {
+                let _ = reply.send(result);
+            }
+            None => {
+                if let Err(error) = result {
+                    eprintln!("{error}");
+                }
+            }
         }
+        if disconnected {
+            break;
+        }
+    }
+
+    if !pending_stats.is_empty()
+        && let Err(error) =
+            database.insert_query_batch(&[], Some(&mut pending_stats), current_second())
+    {
+        eprintln!("{error}");
     }
 }
 
 fn serve_udp(
     socket: Arc<UdpSocket>,
-    work_senders: Vec<mpsc::SyncSender<DnsWorkItem>>,
+    work_queue: Arc<DnsWorkQueue>,
     stats: Arc<Mutex<DnsStats>>,
     stop: Arc<AtomicBool>,
 ) {
     let mut buffer = [0_u8; MAX_DNS_PACKET_SIZE];
-    let mut next_worker = 0_usize;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let (len, client_addr) = match socket.recv_from(&mut buffer) {
             Ok(received) => received,
             Err(error)
@@ -570,36 +695,41 @@ fn serve_udp(
             },
             queued_at: Instant::now(),
         };
-        match dispatch_dns_work(&work_senders, work_item, &mut next_worker) {
+        match work_queue.try_push(work_item) {
             Ok(()) => {}
-            Err(DispatchDnsWorkError::Full) => {
+            Err(WorkQueuePushError::Full) => {
                 record_worker_queue_drop(&stats, "DNS 请求队列已满，已丢弃请求".to_string());
             }
-            Err(DispatchDnsWorkError::Disconnected) => break,
+            Err(WorkQueuePushError::Closed) => break,
         }
     }
 }
 
 fn serve_tcp(
     listener: Arc<TcpListener>,
-    work_senders: Vec<mpsc::SyncSender<DnsWorkItem>>,
+    work_queue: Arc<DnsWorkQueue>,
     stats: Arc<Mutex<DnsStats>>,
     stop: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
 ) {
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let (stream, client_addr) = match listener.accept() {
             Ok(accepted) => accepted,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(TCP_ACCEPT_SLEEP);
-                continue;
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 record_error(&stats, format!("接收 TCP DNS 连接失败：{error}"));
-                thread::sleep(TCP_ACCEPT_SLEEP);
+                thread::sleep(TCP_SHUTDOWN_POLL_INTERVAL);
                 continue;
             }
         };
+
+        // stop() 会向监听地址发起一次本机自连以唤醒阻塞的 accept()，直接退出即可。
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
 
         if !try_acquire_tcp_connection_slot(&active_connections) {
             record_tcp_connection_rejected(&stats, "TCP DNS 连接数已满，已拒绝新连接".to_string());
@@ -609,7 +739,7 @@ fn serve_tcp(
         let connection_slot = TcpConnectionSlot {
             active_connections: Arc::clone(&active_connections),
         };
-        let work_senders = work_senders.clone();
+        let work_queue = Arc::clone(&work_queue);
         let connection_stats = Arc::clone(&stats);
         let stop = Arc::clone(&stop);
         if let Err(error) = thread::Builder::new()
@@ -617,7 +747,7 @@ fn serve_tcp(
             .stack_size(TCP_CONNECTION_STACK_SIZE)
             .spawn(move || {
                 let _slot = connection_slot;
-                handle_tcp_connection(stream, client_addr, work_senders, connection_stats, stop);
+                handle_tcp_connection(stream, client_addr, work_queue, connection_stats, stop);
             })
         {
             record_error(&stats, format!("创建 TCP DNS 连接线程失败：{error}"));
@@ -625,7 +755,7 @@ fn serve_tcp(
     }
 
     while active_connections.load(Ordering::Acquire) > 0 {
-        thread::sleep(TCP_ACCEPT_SLEEP);
+        thread::sleep(TCP_SHUTDOWN_POLL_INTERVAL);
     }
 }
 
@@ -650,7 +780,7 @@ fn try_acquire_tcp_connection_slot(active_connections: &AtomicUsize) -> bool {
 fn handle_tcp_connection(
     mut stream: TcpStream,
     client_addr: SocketAddr,
-    work_senders: Vec<mpsc::SyncSender<DnsWorkItem>>,
+    work_queue: Arc<DnsWorkQueue>,
     stats: Arc<Mutex<DnsStats>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -659,8 +789,7 @@ fn handle_tcp_connection(
         return;
     }
 
-    let mut next_worker = 0_usize;
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Acquire) {
         let query = match read_tcp_dns_query(&mut stream, &stop) {
             Ok(Some(query)) => query,
             Ok(None) => break,
@@ -678,13 +807,13 @@ fn handle_tcp_connection(
             queued_at: Instant::now(),
         };
 
-        match dispatch_dns_work(&work_senders, work_item, &mut next_worker) {
+        match work_queue.try_push(work_item) {
             Ok(()) => {}
-            Err(DispatchDnsWorkError::Full) => {
+            Err(WorkQueuePushError::Full) => {
                 record_worker_queue_drop(&stats, "DNS 请求队列已满，已丢弃 TCP 请求".to_string());
                 break;
             }
-            Err(DispatchDnsWorkError::Disconnected) => break,
+            Err(WorkQueuePushError::Closed) => break,
         }
 
         match response_receiver.recv_timeout(TCP_RESPONSE_TIMEOUT) {
@@ -825,51 +954,6 @@ fn write_tcp_dns_response(stream: &mut TcpStream, response: &[u8]) -> Result<(),
                 TcpWriteError::Failed(error.to_string())
             }
         })
-}
-
-enum DispatchDnsWorkError {
-    Full,
-    Disconnected,
-}
-
-fn dispatch_dns_work(
-    senders: &[mpsc::SyncSender<DnsWorkItem>],
-    work_item: DnsWorkItem,
-    next_worker: &mut usize,
-) -> Result<(), DispatchDnsWorkError> {
-    if senders.is_empty() {
-        return Err(DispatchDnsWorkError::Disconnected);
-    }
-
-    let start = *next_worker % senders.len();
-    let mut pending = Some(work_item);
-    let mut has_full_queue = false;
-    for offset in 0..senders.len() {
-        let index = (start + offset) % senders.len();
-        let item = pending
-            .take()
-            .expect("pending DNS work item should exist before send attempt");
-
-        match senders[index].try_send(item) {
-            Ok(()) => {
-                *next_worker = index.wrapping_add(1);
-                return Ok(());
-            }
-            Err(mpsc::TrySendError::Full(item)) => {
-                has_full_queue = true;
-                pending = Some(item);
-            }
-            Err(mpsc::TrySendError::Disconnected(item)) => {
-                pending = Some(item);
-            }
-        }
-    }
-
-    if has_full_queue {
-        Err(DispatchDnsWorkError::Full)
-    } else {
-        Err(DispatchDnsWorkError::Disconnected)
-    }
 }
 
 #[cfg(test)]
@@ -1404,8 +1488,8 @@ mod tests {
                 .total as usize,
             STEADY_EVENTS
         );
-        assert!(first_visible < Duration::from_millis(500));
-        assert!(max_flush < Duration::from_secs(1));
+        assert!(first_visible < QUERY_LOG_BATCH_WAIT_TIMEOUT + Duration::from_millis(400));
+        assert!(max_flush < QUERY_LOG_BATCH_WAIT_TIMEOUT + Duration::from_secs(1));
 
         let legacy_database = Arc::new(Database::open_in_memory().unwrap());
         let (legacy_sender, legacy_receiver) = mpsc::channel();
@@ -1685,6 +1769,8 @@ mod tests {
         }
         let server = DnsServer {
             workers: Default::default(),
+            work_queue: Arc::new(DnsWorkQueue::new(1)),
+            tcp_wake_addrs: Vec::new(),
             persistence_sender: None,
             stop: Arc::new(AtomicBool::new(false)),
             threads: vec![finished_thread],
@@ -2391,5 +2477,107 @@ mod tests {
 
         server.stop();
         upstream_thread.join().expect("模拟上游线程应正常结束");
+    }
+
+    #[test]
+    fn shared_work_queue_prevents_slow_upstream_from_blocking_local_queries() {
+        // 绑一个永不回复的 UDP 黑洞作为上游，制造长时间阻塞在转发上的 worker。
+        let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("黑洞上游应可绑定");
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let port = available_local_port();
+        let config = AppConfig {
+            listen_host: Ipv4Addr::LOCALHOST.to_string(),
+            listen_port: port,
+            listen_ipv6: false,
+            upstream_dns: blackhole_addr.to_string(),
+            fallback_dns: String::new(),
+            dns_cache_enabled: false,
+            query_log_enabled: false,
+            statistics_enabled: false,
+            ..AppConfig::default()
+        };
+        let stats = Arc::new(Mutex::new(DnsStats::default()));
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let server = DnsServer::start(config, "||blocked.example^", Arc::clone(&stats), database)
+            .expect("DNS 服务应可启动");
+
+        // 先连续发送 2 个不同慢域名占住 2 个 worker，再连续发送 32 次本地拦截请求；
+        // 共享队列下任何空闲 worker 都能立刻接手，不会出现轮询撞到慢 worker 的 2s 队头阻塞。
+        let sender_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for index in 0..2 {
+            let slow = super::super::diagnostics::build_query(&format!("slow-{index}.example"), 1)
+                .unwrap();
+            sender_socket
+                .send_to(&slow, (Ipv4Addr::LOCALHOST, port))
+                .unwrap();
+        }
+        thread::sleep(Duration::from_millis(30));
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let blocked_query = super::super::diagnostics::build_query("blocked.example", 1).unwrap();
+        let mut response = [0_u8; 512];
+        let started = Instant::now();
+        for _ in 0..32 {
+            client
+                .send_to(&blocked_query, (Ipv4Addr::LOCALHOST, port))
+                .unwrap();
+            let (len, _) = client.recv_from(&mut response).unwrap();
+            assert!(len >= blocked_query.len());
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "本地拦截请求不应被慢上游 worker 队头阻塞，实际耗时 {:?}",
+            started.elapsed()
+        );
+
+        server.stop();
+    }
+
+    #[test]
+    fn query_log_writer_coalesces_statistics_writes_and_flushes_on_barrier() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let writer = thread::spawn({
+            let db = Arc::clone(&db);
+            move || {
+                run_query_log_writer_with_intervals(
+                    db,
+                    rx,
+                    Duration::from_millis(30),
+                    Duration::from_secs(30),
+                    |_, _| {},
+                );
+            }
+        });
+
+        let mut entry = persistence_entry();
+        entry.persist_statistics = true;
+        entry.entry.domain = "coalesced.example".into();
+        tx.send(QueryWriteMessage::Event(entry.clone())).unwrap();
+
+        // 日志应按较短批次窗口落盘，而统计仍暂存在内存中等待聚合窗口或显式 Flush。
+        let started = Instant::now();
+        while db.query_logs(24, "all", "", 1, 20).unwrap().total < 1 {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(db.log_stats(0).unwrap().queries, 0);
+
+        tx.send(QueryWriteMessage::Event(entry)).unwrap();
+        let (flush_tx, flush_rx) = mpsc::channel();
+        tx.send(QueryWriteMessage::Flush(flush_tx)).unwrap();
+        flush_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(db.query_logs(24, "all", "", 1, 20).unwrap().total, 2);
+        assert_eq!(db.log_stats(0).unwrap().queries, 2);
+
+        drop(tx);
+        writer.join().unwrap();
     }
 }

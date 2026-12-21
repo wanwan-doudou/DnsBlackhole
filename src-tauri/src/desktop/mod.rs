@@ -145,11 +145,16 @@ pub fn run() {
                 tray::page_loading(webview.app_handle());
             }
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
+                tray::set_main_window_visible(window.app_handle(), false);
             }
+            WindowEvent::Focused(true) if window.label() == "main" => {
+                tray::set_main_window_visible(window.app_handle(), true);
+            }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

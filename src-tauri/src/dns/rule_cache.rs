@@ -20,7 +20,7 @@ use crate::{config, config::AppConfig, storage};
 
 use super::rules::{CompiledRules, compile_rules, custom_rules_have_badfilter};
 
-const RULE_CACHE_FORMAT_VERSION: u32 = 5;
+const RULE_CACHE_FORMAT_VERSION: u32 = 6;
 const RULE_CACHE_MAGIC: [u8; 8] = *b"DNSBRC03";
 const RULE_CACHE_FILE: &str = ".compiled-rules-v3.postcard";
 const LEGACY_RULE_CACHE_FILES: [&str; 2] =
@@ -946,6 +946,53 @@ mod tests {
         assert!(!filters_dir.join(RULE_CACHE_FILE).exists());
         assert!(!filters_dir.join(LEGACY_RULE_CACHE_FILES[0]).exists());
         assert!(!temporary_cache.exists());
+
+        fs::remove_dir_all(dir).expect("temporary directory should remove");
+    }
+
+    #[test]
+    fn cache_round_trip_exceeding_deserialize_scratch_buffer_hits_cache() {
+        let _guard = lock_rule_load();
+        forget_active_rules();
+        let dir = temporary_directory("large-roundtrip");
+        let filters_dir = storage::filters_dir(&dir);
+        fs::create_dir_all(&filters_dir).expect("filters directory should create");
+
+        // 生成超过 1 MiB scratch 缓冲（arena + slots 共 ~2.4 MiB）的规则，验证分块反序列化复用 scratch。
+        let mut raw = String::with_capacity(60_000 * 32);
+        for index in 0..60_000_usize {
+            raw.push_str(&format!("||bulk-domain-{index:06}.ads.example^\n"));
+        }
+        fs::write(filters_dir.join("bulk.txt"), raw).expect("bulk filter should write");
+
+        let config = AppConfig {
+            filters: vec![crate::config::FilterSubscription {
+                id: "bulk".to_string(),
+                name: "Bulk".to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
+            blacklist: String::new(),
+            ..Default::default()
+        };
+
+        let compiled = load_or_compile_rules(&dir, &config);
+        assert_eq!(compiled.source, RuleLoadSource::Compiled);
+        let cache_size = fs::metadata(rule_cache_path(&dir))
+            .expect("rule cache should exist")
+            .len();
+        assert!(
+            cache_size as usize > DESERIALIZE_BUFFER_SIZE,
+            "cache size {cache_size} should exceed DESERIALIZE_BUFFER_SIZE ({DESERIALIZE_BUFFER_SIZE})"
+        );
+        drop(compiled);
+
+        forget_active_rules();
+        let cached = load_or_compile_rules(&dir, &config);
+        assert_eq!(cached.source, RuleLoadSource::Cache);
+        assert!(cached.rules.is_blocked("bulk-domain-000000.ads.example", 1));
+        assert!(cached.rules.is_blocked("bulk-domain-059999.ads.example", 1));
+        assert!(!cached.rules.is_blocked("clean.example", 1));
 
         fs::remove_dir_all(dir).expect("temporary directory should remove");
     }

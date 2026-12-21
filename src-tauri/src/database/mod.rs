@@ -46,8 +46,8 @@ mod rankings;
 pub(crate) use rankings::ClientCounts;
 
 use rankings::{
-    blocklist_hit_counts, client_counts, client_traffic_counts, domain_traffic_counts,
-    grouped_domain_counts, traffic_buckets, upstream_avg_latency, upstream_request_counts,
+    blocklist_hit_counts, grouped_client_stats, grouped_domain_stats, traffic_buckets,
+    upstream_avg_latency, upstream_request_counts,
 };
 
 const UPSERT_SECURITY_EVENT_SQL: &str = "
@@ -181,7 +181,16 @@ const TRAFFIC_RETENTION_HOURS: u64 = 30 * 24;
 // 避免稳态下为极小收益频繁 VACUUM。
 const VACUUM_FREELIST_MIN_BYTES: u64 = 32 * 1024 * 1024;
 const VACUUM_FREELIST_MIN_RATIO: f64 = 0.25;
-type DomainRankings = (HashMap<String, u64>, HashMap<String, u64>);
+type DomainStatsResult = (
+    HashMap<String, u64>,
+    HashMap<String, u64>,
+    HashMap<String, u64>,
+);
+type ClientStatsResult = (
+    HashMap<String, u64>,
+    HashMap<String, u64>,
+    HashMap<String, u64>,
+);
 #[derive(Debug, Clone, Copy, Default)]
 struct DashboardTotals {
     queries: u64,
@@ -210,6 +219,36 @@ struct StatDelta {
     latency_total_ms: u64,
     latency_samples: u64,
     traffic: TrafficTotals,
+}
+
+/// 写入线程在内存中跨多个日志批次合并统计增量，按秒级间隔统一 upsert，
+/// 避免高频微事务反复修改 `statistics_hourly` 与 `dashboard_summary_stats` 的二级索引页。
+#[derive(Debug, Default)]
+pub(crate) struct PendingStatisticsBatch {
+    deltas: HashMap<HourlyStatKey, StatDelta>,
+    observed_at: u64,
+}
+
+impl PendingStatisticsBatch {
+    pub(crate) fn accumulate(&mut self, entries: &[QueryPersistenceEntry], timestamp: u64) {
+        let had_any = accumulate_hourly_stats(&mut self.deltas, entries, timestamp);
+        if had_any {
+            self.observed_at = self.observed_at.max(timestamp);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.deltas.is_empty()
+    }
+
+    pub(crate) fn key_count(&self) -> usize {
+        self.deltas.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.deltas.clear();
+        self.observed_at = 0;
+    }
 }
 
 /// Web 管理密码凭据。密码只以 Argon2id 的 PHC 字符串形式存在，不保留明文。

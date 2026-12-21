@@ -54,6 +54,7 @@ export function QueryLogsView() {
   const { t } = useI18n();
   const {
     config,
+    windowVisible,
     queryLogPrefill,
     clearQueryLogPrefill,
     clientNameMap,
@@ -199,9 +200,10 @@ export function QueryLogsView() {
     return () => abortRef.current?.abort();
   }, [cursorStack, fetchLogs, page]);
 
-  // 实时刷新（仅在首页、无搜索筛选、未暂停、未打开抽屉时运行）
+  // 实时刷新（仅在窗口可见、首页、无搜索筛选、未暂停、未打开抽屉时运行）
   useEffect(() => {
     if (
+      !windowVisible ||
       livePaused ||
       page !== 1 ||
       query.filter !== "all" ||
@@ -213,12 +215,12 @@ export function QueryLogsView() {
       return;
     }
     const timer = window.setInterval(() => {
-      if (!document.hidden) {
+      if (!document.hidden && windowVisible) {
         void fetchLogs(1, "", true);
       }
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [fetchLogs, livePaused, page, query, selectedRecord]);
+  }, [fetchLogs, livePaused, page, query, selectedRecord, windowVisible]);
 
   const pagination = queryLogPaginationState(page, logPage?.total ?? 0, PAGE_SIZE, loading);
   const advancedCount = activeAdvancedQueryFilterCount(query);
