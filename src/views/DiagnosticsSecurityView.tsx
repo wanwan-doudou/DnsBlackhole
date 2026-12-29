@@ -20,6 +20,7 @@ import { CustomSelect } from "../components/CustomSelect";
 import { FilterProxyFields } from "../components/FilterProxyFields";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow } from "../components/Switch";
+import { ConfigUnavailablePanel } from "../components/ViewState";
 import { formatCount, formatElapsedMs, formatTime } from "../format";
 import { useI18n } from "../i18n";
 import { passwordIssue } from "../login";
@@ -39,6 +40,7 @@ export function DiagnosticsSecurityView() {
     diagnosticPrefill,
     clearDiagnosticPrefill,
     detectedSystemProxy,
+    getSessionGeneration,
     navigate,
     updateConfig,
     refreshStatusOnly,
@@ -63,6 +65,16 @@ export function DiagnosticsSecurityView() {
 
   const diagSeqRef = useRef(0);
   const runningDiagRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      diagSeqRef.current += 1;
+      runningDiagRef.current = false;
+    };
+  }, []);
 
   const runTrace = useCallback(
     async (
@@ -71,13 +83,15 @@ export function DiagnosticsSecurityView() {
       targetClient = clientIp,
       targetMode = mode,
       targetProbe = probeAllUpstreams,
+      forceReplace = false,
     ) => {
-      if (runningDiagRef.current) return;
+      if (runningDiagRef.current && !forceReplace) return;
       const cleanDomain = targetDomain.trim();
       if (!cleanDomain) {
         pushToast(t("请输入需要诊断的域名或 IP（PTR 反查）"), "error");
         return;
       }
+      const sessionGen = getSessionGeneration();
       const seq = ++diagSeqRef.current;
       runningDiagRef.current = true;
       setRunningDiag(true);
@@ -89,26 +103,26 @@ export function DiagnosticsSecurityView() {
           mode: targetMode,
           probeAllUpstreams: targetMode === "preview" ? false : targetProbe,
         });
-        if (seq === diagSeqRef.current) {
+        if (mountedRef.current && seq === diagSeqRef.current && sessionGen === getSessionGeneration()) {
           setReport(result);
         }
       } catch (error) {
         // 绝不静默降级到旧接口，避免“零上游发包”预览模式意外将私网域名发往公网上游。
-        if (seq === diagSeqRef.current) {
+        if (mountedRef.current && seq === diagSeqRef.current && sessionGen === getSessionGeneration()) {
           pushToast(error instanceof Error ? error.message : String(error), "error");
         }
       } finally {
-        if (seq === diagSeqRef.current) {
+        if (mountedRef.current && seq === diagSeqRef.current) {
           runningDiagRef.current = false;
           setRunningDiag(false);
         }
       }
     },
-    [clientIp, domain, mode, probeAllUpstreams, pushToast, queryType, t],
+    [clientIp, domain, getSessionGeneration, mode, probeAllUpstreams, pushToast, queryType, t],
   );
 
   useEffect(() => {
-    if (!diagnosticPrefill) return;
+    if (!diagnosticPrefill || diagnosticsTab !== "trace") return;
     const prefill = diagnosticPrefill;
     clearDiagnosticPrefill();
     setDomain(prefill.domain);
@@ -122,23 +136,29 @@ export function DiagnosticsSecurityView() {
     setQueryType(validType);
     setClientIp(prefill.clientIp ?? "");
     setMode("resolve");
-    void runTrace(prefill.domain, validType, prefill.clientIp ?? "", "resolve", false);
-  }, [clearDiagnosticPrefill, diagnosticPrefill, pushToast, runTrace, t]);
+    // 诊断运行中到达的新预填直接替换旧任务，确保表单内容与最终诊断结果一致。
+    void runTrace(prefill.domain, validType, prefill.clientIp ?? "", "resolve", false, true);
+  }, [clearDiagnosticPrefill, diagnosticPrefill, diagnosticsTab, pushToast, runTrace, t]);
 
   const handleClearSecurityEvents = async () => {
+    const sessionGen = getSessionGeneration();
     const ok = await confirmAction({
       title: t("清除安全事件"),
       message: t("将删除全部已持久化的安全事件历史，不影响查询日志与统计数据。"),
       confirmLabel: t("确认清除"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || sessionGen !== getSessionGeneration()) return;
     try {
       await clearSecurityEvents();
+      if (sessionGen !== getSessionGeneration()) return;
       await refreshStatusOnly(true);
+      if (sessionGen !== getSessionGeneration()) return;
       pushToast(t("安全事件历史已清除"), "success");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     }
   };
 
@@ -149,17 +169,23 @@ export function DiagnosticsSecurityView() {
       pushToast(issue, "error");
       return;
     }
+    const sessionGen = getSessionGeneration();
     setPwdBusy(true);
     try {
       await changeWebAdminPassword(curPwd, newPwd);
+      if (sessionGen !== getSessionGeneration()) return;
       setCurPwd("");
       setNewPwd("");
       setConfirmPwd("");
       pushToast(t("管理密码已更新，其它设备上的会话已失效"), "success");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     } finally {
-      setPwdBusy(false);
+      if (sessionGen === getSessionGeneration()) {
+        setPwdBusy(false);
+      }
     }
   };
 
@@ -413,6 +439,7 @@ export function DiagnosticsSecurityView() {
       )}
 
       {/* 子页签 2：安全防护与事件审计 */}
+      {diagnosticsTab === "security" && !config && <ConfigUnavailablePanel compact />}
       {diagnosticsTab === "security" && config && (
         <div className="stack-md">
           {!isDesktop && (

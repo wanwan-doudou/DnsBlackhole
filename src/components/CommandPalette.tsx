@@ -38,6 +38,7 @@ export function CommandPalette() {
     openDiagnosticsFor,
     status,
     health,
+    canControlRuntime,
     themePreference,
     changeTheme,
     handlePauseProtection,
@@ -86,15 +87,25 @@ export function CommandPalette() {
       { id: "nav-diag", label: t("前往诊断与安全"), hint: t("页面"), keywords: "diagnostics security 诊断 安全 事件", icon: ShieldCheck, run: () => navigate("diagnostics") },
       { id: "nav-settings", label: t("前往设置与关于"), hint: t("页面"), keywords: "settings about system dns service 设置 关于 服务", icon: Settings, run: () => navigate("settings") },
       { id: "act-refresh", label: t("立即刷新全部状态与统计"), hint: t("操作"), keywords: "refresh reload 刷新", icon: RefreshCw, run: () => void refreshAll(true) },
-      { id: "act-cache", label: t("清除 DNS 内存缓存"), hint: t("操作"), keywords: "cache clear 缓存", icon: Eraser, run: () => void handleClearDnsCache() },
     );
 
-    if (isRunning && !isPaused) {
+    if (canControlRuntime) {
+      list.push({
+        id: "act-cache",
+        label: t("清除 DNS 内存缓存"),
+        hint: t("操作"),
+        keywords: "cache clear 缓存",
+        icon: Eraser,
+        run: () => void handleClearDnsCache(),
+      });
+    }
+
+    if (canControlRuntime && isRunning && !isPaused) {
       list.push(
         { id: "act-pause-5", label: t("暂停过滤 5 分钟"), hint: t("保护"), keywords: "pause 暂停", icon: Pause, run: () => void handlePauseProtection(300) },
         { id: "act-pause-30", label: t("暂停过滤 30 分钟"), hint: t("保护"), keywords: "pause 暂停", icon: Pause, run: () => void handlePauseProtection(1800) },
       );
-    } else if (isRunning && isPaused) {
+    } else if (canControlRuntime && isRunning && isPaused) {
       list.push({
         id: "act-resume",
         label: t("立即恢复过滤"),
@@ -136,6 +147,7 @@ export function CommandPalette() {
         item.hint.toLowerCase().includes(lower),
     );
   }, [
+    canControlRuntime,
     changeTheme,
     checkForAppUpdate,
     handleClearDnsCache,

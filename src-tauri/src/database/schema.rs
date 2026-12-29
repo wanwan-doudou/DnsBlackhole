@@ -140,6 +140,8 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), String> {
             upstream_bytes_out INTEGER NOT NULL DEFAULT 0,
             upstream_bytes_in INTEGER NOT NULL DEFAULT 0,
             cache_saved_bytes INTEGER NOT NULL DEFAULT 0,
+            cache_hits INTEGER NOT NULL DEFAULT 0,
+            cache_misses INTEGER NOT NULL DEFAULT 0,
             first_seen_at INTEGER NOT NULL,
             last_seen_at INTEGER NOT NULL,
             PRIMARY KEY (scope, dimension, value)
@@ -161,6 +163,8 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), String> {
             upstream_bytes_out INTEGER NOT NULL DEFAULT 0,
             upstream_bytes_in INTEGER NOT NULL DEFAULT 0,
             cache_saved_bytes INTEGER NOT NULL DEFAULT 0,
+            cache_hits INTEGER NOT NULL DEFAULT 0,
+            cache_misses INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (hour, dimension, value)
         ) WITHOUT ROWID;
         ",
@@ -187,7 +191,7 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), String> {
     add_column_if_missing(conn, "query_logs", "response_answer_count", "INTEGER")?;
     add_column_if_missing(conn, "query_logs", "response_answers", "TEXT")?;
     add_column_if_missing(conn, "query_logs", "response_truncated", "INTEGER")?;
-    // 流量统计是后加的，老库按 0 起算：既往查询没有留下报文长度，无法回填。
+    // 流量与缓存命中统计是后加的，老库按 0 起算（O(1) 加列，避免启动时全表扫描旧查询日志）。
     for table in ["statistics_hourly", "dashboard_summary_stats"] {
         for column in [
             "client_bytes_in",
@@ -195,6 +199,8 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), String> {
             "upstream_bytes_out",
             "upstream_bytes_in",
             "cache_saved_bytes",
+            "cache_hits",
+            "cache_misses",
         ] {
             add_column_if_missing(conn, table, column, "INTEGER NOT NULL DEFAULT 0")?;
         }
@@ -348,11 +354,11 @@ pub(super) fn migrate_blocklist_source_to_id(conn: &Connection) -> Result<(), St
                 "INSERT INTO statistics_hourly (
                      hour, dimension, value, queries, blocked, forwarded, failed,
                      requests, latency_total_ms, latency_samples,
-                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes
+                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses
                  )
                  SELECT hour, dimension, ?2, queries, blocked, forwarded, failed,
                         requests, latency_total_ms, latency_samples,
-                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes
+                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses
                  FROM statistics_hourly
                  WHERE dimension = 'blocklist' AND value = ?1
                  ON CONFLICT(hour, dimension, value) DO UPDATE SET
@@ -367,6 +373,8 @@ pub(super) fn migrate_blocklist_source_to_id(conn: &Connection) -> Result<(), St
                      upstream_bytes_out = upstream_bytes_out + excluded.upstream_bytes_out,
                      upstream_bytes_in = upstream_bytes_in + excluded.upstream_bytes_in,
                      cache_saved_bytes = cache_saved_bytes + excluded.cache_saved_bytes,
+                     cache_hits = cache_hits + excluded.cache_hits,
+                     cache_misses = cache_misses + excluded.cache_misses,
                      latency_samples = latency_samples + excluded.latency_samples",
                 params![filter.name, tag],
             )
@@ -380,11 +388,11 @@ pub(super) fn migrate_blocklist_source_to_id(conn: &Connection) -> Result<(), St
                 "INSERT INTO dashboard_summary_stats (
                      scope, dimension, value, queries, blocked, forwarded, failed,
                      requests, latency_total_ms, latency_samples,
-                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, first_seen_at, last_seen_at
+                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses, first_seen_at, last_seen_at
                  )
                  SELECT scope, dimension, ?2, queries, blocked, forwarded, failed,
                         requests, latency_total_ms, latency_samples,
-                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, first_seen_at, last_seen_at
+                        client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses, first_seen_at, last_seen_at
                  FROM dashboard_summary_stats
                  WHERE dimension = 'blocklist' AND value = ?1
                  ON CONFLICT(scope, dimension, value) DO UPDATE SET
@@ -399,6 +407,8 @@ pub(super) fn migrate_blocklist_source_to_id(conn: &Connection) -> Result<(), St
                      upstream_bytes_out = upstream_bytes_out + excluded.upstream_bytes_out,
                      upstream_bytes_in = upstream_bytes_in + excluded.upstream_bytes_in,
                      cache_saved_bytes = cache_saved_bytes + excluded.cache_saved_bytes,
+                     cache_hits = cache_hits + excluded.cache_hits,
+                     cache_misses = cache_misses + excluded.cache_misses,
                      latency_samples = latency_samples + excluded.latency_samples,
                      first_seen_at = min(first_seen_at, excluded.first_seen_at),
                      last_seen_at = max(last_seen_at, excluded.last_seen_at)",
@@ -533,12 +543,12 @@ pub(super) fn rebuild_lifetime_statistics(
     let sql = format!(
         "INSERT INTO dashboard_summary_stats (
             scope, dimension, value, queries, blocked, forwarded, failed,
-            requests, latency_total_ms, latency_samples, client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, first_seen_at, last_seen_at
+            requests, latency_total_ms, latency_samples, client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses, first_seen_at, last_seen_at
          )
          SELECT
             'all', dimension, value, SUM(queries), SUM(blocked), SUM(forwarded),
             SUM(failed), SUM(requests), SUM(latency_total_ms), SUM(latency_samples),
-            SUM(client_bytes_in), SUM(client_bytes_out), SUM(upstream_bytes_out), SUM(upstream_bytes_in), SUM(cache_saved_bytes),
+            SUM(client_bytes_in), SUM(client_bytes_out), SUM(upstream_bytes_out), SUM(upstream_bytes_in), SUM(cache_saved_bytes), SUM(cache_hits), SUM(cache_misses),
             MIN(hour) * 3600, MAX(hour) * 3600
          FROM statistics_hourly
          {where_sql}
@@ -826,9 +836,9 @@ pub(super) fn backfill_hourly_statistics_if_empty(conn: &Connection) -> Result<(
             "
             INSERT INTO statistics_hourly
                 (hour, dimension, value, queries, blocked, forwarded, failed,
-                 client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes)
+                 client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses)
             SELECT first_seen_at / 3600, 'total', '', queries, blocked,
-                   forwarded, failed, client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes
+                   forwarded, failed, client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses
             FROM dashboard_summary_stats
             WHERE dimension = 'total' AND value = '' AND (
                 scope != 'all' OR NOT EXISTS (
@@ -840,11 +850,11 @@ pub(super) fn backfill_hourly_statistics_if_empty(conn: &Connection) -> Result<(
             INSERT INTO statistics_hourly
                 (hour, dimension, value, queries, blocked, forwarded, failed,
                  requests, latency_total_ms, latency_samples,
-                 client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes)
+                 client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses)
             SELECT
                 last_seen_at / 3600, dimension, value, queries, blocked, forwarded,
                 failed, requests, latency_total_ms, latency_samples,
-                client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes
+                client_bytes_in, client_bytes_out, upstream_bytes_out, upstream_bytes_in, cache_saved_bytes, cache_hits, cache_misses
             FROM dashboard_summary_stats
             WHERE scope = 'all' AND dimension != 'total';
             ",

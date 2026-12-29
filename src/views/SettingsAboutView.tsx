@@ -22,8 +22,6 @@ import {
   isPreviewMode,
   openMacosServiceSettings,
   requestDataMigration,
-  restoreLinuxSystemDns,
-  takeOverLinuxSystemDns,
   takeOverMacosSystemDns,
   takeOverWindowsSystemDns,
   uninstallMacosService,
@@ -33,6 +31,7 @@ import appIconUrl from "../app-icon.png";
 import { CustomSelect } from "../components/CustomSelect";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow } from "../components/Switch";
+import { ConfigUnavailablePanel } from "../components/ViewState";
 import { chooseConfigBackup, exportConfigBackup, exportSanitizedDiagnostics } from "../config-transfer";
 import { formatBytes } from "../format";
 import { useI18n, type LocalePreference } from "../i18n";
@@ -56,12 +55,22 @@ export function SettingsAboutView() {
     appVersion,
     config,
     status,
+    health,
+    initialLoading,
+    runtimeStatusUnknown,
+    filterUpdateTaskId,
     storageInfo,
-    windowsService,
     windowsSystemDns,
-    macosService,
     macosSystemDns,
     linuxSystemDns,
+    effectiveService,
+    applyWindowsSystemDnsStatus,
+    applyMacosSystemDnsStatus,
+    takeOverLinuxSystemDnsAction,
+    restoreLinuxSystemDnsAction,
+    configMutationBusy,
+    getSessionGeneration,
+    getSessionSignal,
     settingsTab,
     navigate,
     themePreference,
@@ -71,7 +80,6 @@ export function SettingsAboutView() {
     saveConfig,
     refreshAll,
     refreshPlatformAndHealth,
-    syncAuthoritativeConfigFields,
     confirmAction,
     pushToast,
     setSystemDnsFallbackOpen,
@@ -90,7 +98,14 @@ export function SettingsAboutView() {
   const [pendingStorageTarget, setPendingStorageTarget] = useState<StorageTargetInfo | null>(null);
   const [migratingStorage, setMigratingStorage] = useState(false);
 
-  const os = platform?.os ?? "windows";
+  const os = platform?.os ?? null;
+  const serviceStatusReady =
+    os === "windows" || os === "macos" ? effectiveService.known : true;
+  const canUninstallService = effectiveService.canUninstall;
+  const dnsRunning = health?.dns_running ?? status?.running;
+  const listenAddress = health?.listen_addr || status?.listen_addr || "—";
+  const backupRestoreDisabled = configMutationBusy || filterUpdateTaskId !== null;
+  const canTakeOverSystemDns = effectiveService.canTakeOverSystemDns;
 
   const openExternal = async (url: string) => {
     try {
@@ -112,7 +127,7 @@ export function SettingsAboutView() {
         await installWindowsService();
         pushToast(t("Windows DNS 后台服务已安装并就绪"), "success");
       } else if (os === "macos") {
-        const status = await installMacosService(Boolean(macosService?.needsRepair));
+        const status = await installMacosService(Boolean(effectiveService.needsRepair));
         if (status.approvalReset || status.requiresApproval) {
           pushToast(t("后台服务已重新注册，请在“登录项与扩展”中重新授权 DnsBlackhole"), "warning");
           await openMacosServiceSettings();
@@ -153,42 +168,55 @@ export function SettingsAboutView() {
   };
 
   const handleTakeOverSystemDns = async () => {
+    const sessionGen = getSessionGeneration();
     setSysDnsBusy(true);
     try {
       if (os === "windows") {
-        await takeOverWindowsSystemDns();
+        const next = await takeOverWindowsSystemDns();
+        if (sessionGen !== getSessionGeneration()) return;
+        applyWindowsSystemDnsStatus(next);
+        await refreshPlatformAndHealth();
       } else if (os === "macos") {
-        await takeOverMacosSystemDns();
+        const next = await takeOverMacosSystemDns();
+        if (sessionGen !== getSessionGeneration()) return;
+        applyMacosSystemDnsStatus(next);
+        await refreshPlatformAndHealth();
       } else {
-        await takeOverLinuxSystemDns();
-        await syncAuthoritativeConfigFields(["enabled", "listen_port"]);
+        const next = await takeOverLinuxSystemDnsAction();
+        if (!next) return;
       }
-      await refreshPlatformAndHealth();
+      if (sessionGen !== getSessionGeneration()) return;
       pushToast(t("已成功接管系统 DNS"), "success");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     } finally {
-      setSysDnsBusy(false);
+      if (sessionGen === getSessionGeneration()) {
+        setSysDnsBusy(false);
+      }
     }
   };
 
   const handleRestoreLinuxSystemDns = async () => {
+    const sessionGen = getSessionGeneration();
     setSysDnsBusy(true);
     try {
-      const result = await restoreLinuxSystemDns();
-      await Promise.all([
-        refreshPlatformAndHealth(),
-        syncAuthoritativeConfigFields(["enabled", "listen_port"]),
-      ]);
+      const result = await restoreLinuxSystemDnsAction();
+      if (!result || sessionGen !== getSessionGeneration()) return;
       if (result.pending || result.conflict) {
         pushToast(result.message || t("系统 DNS 恢复存在待确认项，请查看状态说明"), "warning");
       } else {
         pushToast(t("已恢复 Linux 系统 DNS"), "success");
       }
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     } finally {
-      setSysDnsBusy(false);
+      if (sessionGen === getSessionGeneration()) {
+        setSysDnsBusy(false);
+      }
     }
   };
 
@@ -229,29 +257,45 @@ export function SettingsAboutView() {
   };
 
   const handleClearFilterCache = async () => {
+    const sessionGen = getSessionGeneration();
     try {
       const result = await clearFilterCache();
+      if (sessionGen !== getSessionGeneration()) return;
       await refreshAll(false);
+      if (sessionGen !== getSessionGeneration()) return;
       pushToast(result.message, "success");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     }
   };
 
   const handleImportConfig = async () => {
+    if (backupRestoreDisabled) {
+      pushToast(t("正在提交其他配置更改，请稍候重试"), "info");
+      return;
+    }
+    const sessionGen = getSessionGeneration();
     try {
       const imported = await chooseConfigBackup();
-      if (!imported) return;
+      if (!imported || sessionGen !== getSessionGeneration()) return;
       const ok = await confirmAction({
         title: t("确认恢复配置备份"),
         message: t("将使用备份文件中的全部设置覆盖当前配置，确认立即保存并应用？"),
         confirmLabel: t("恢复并应用"),
       });
-      if (!ok) return;
+      if (!ok || sessionGen !== getSessionGeneration()) return;
+      if (backupRestoreDisabled) {
+        pushToast(t("正在提交其他配置更改，请稍候重试"), "info");
+        return;
+      }
       // 仅在后端保存并校验成功后由 saveConfig 提交基线，避免失败时误把导入值标为已保存。
       await saveConfig(imported);
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     }
   };
 
@@ -267,45 +311,64 @@ export function SettingsAboutView() {
 
   const handleExportDiagnostics = async () => {
     if (!config) return;
+    const sessionGen = getSessionGeneration();
+    const signal = getSessionSignal();
     try {
-      const done = await exportSanitizedDiagnostics(config, status);
-      if (done) pushToast(t("脱敏诊断报告已导出"), "success");
+      const done = await exportSanitizedDiagnostics(config, status, {
+        signal,
+        isSessionValid: () => sessionGen === getSessionGeneration(),
+      });
+      if (done && sessionGen === getSessionGeneration()) {
+        pushToast(t("脱敏诊断报告已导出"), "success");
+      }
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     }
   };
 
   const handleClearQueryLogs = async () => {
+    const sessionGen = getSessionGeneration();
     const ok = await confirmAction({
       title: t("清除查询日志"),
       message: t("此操作将永久删除历史 DNS 查询明细，不可撤销。"),
       confirmLabel: t("确认清除"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || sessionGen !== getSessionGeneration()) return;
     try {
       await clearQueryLogs();
+      if (sessionGen !== getSessionGeneration()) return;
       await refreshAll(true);
+      if (sessionGen !== getSessionGeneration()) return;
       pushToast(t("查询日志已清除"), "success");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     }
   };
 
   const handleClearStatistics = async () => {
+    const sessionGen = getSessionGeneration();
     const ok = await confirmAction({
       title: t("清除统计数据"),
       message: t("此操作将清空历史趋势与排行统计，不可撤销。"),
       confirmLabel: t("确认清除"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || sessionGen !== getSessionGeneration()) return;
     try {
       await clearStatistics();
+      if (sessionGen !== getSessionGeneration()) return;
       await refreshAll(true);
+      if (sessionGen !== getSessionGeneration()) return;
       pushToast(t("统计数据已清除"), "success");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     }
   };
 
@@ -313,7 +376,7 @@ export function SettingsAboutView() {
     const summary = [
       `DnsBlackhole v${appVersion}`,
       `Platform: ${platform?.os ?? "unknown"} (${platform?.arch ?? "unknown"}) · ${platform?.runtime_kind ?? "desktop"}`,
-      `DNS Core: ${status?.running ? `running (${status.listen_addr})` : "stopped"}`,
+      `DNS Core: ${dnsRunning === undefined ? "unknown" : dnsRunning ? `running (${listenAddress})` : "stopped"}`,
       `Rules: ${status?.summary.block_rules ?? 0} block / ${status?.summary.allow_rules ?? 0} allow`,
     ].join("\n");
     try {
@@ -356,9 +419,9 @@ export function SettingsAboutView() {
       </header>
 
       {/* 子页签 1：常规与系统集成 */}
-      {settingsTab === "general" && config && (
+      {settingsTab === "general" && (
         <div className="stack-md">
-          {/* 外观与零刷新语言 + 常规启动 */}
+          {/* 外观与零刷新语言 + 常规启动（外观与系统服务不依赖配置，服务未安装时也不白屏） */}
           <div className="grid-2">
             <section className="surface-panel">
               <div className="panel-header">
@@ -393,51 +456,55 @@ export function SettingsAboutView() {
               </div>
             </section>
 
-            <section className="surface-panel">
-              <div className="panel-header">
-                <div className="panel-header-copy">
-                  <h2>{t("常规与启动")}</h2>
-                  <p>{t("控制过滤总开关、自动更新周期与开机启动行为。")}</p>
+            {config ? (
+              <section className="surface-panel">
+                <div className="panel-header">
+                  <div className="panel-header-copy">
+                    <h2>{t("常规与启动")}</h2>
+                    <p>{t("控制过滤总开关、自动更新周期与开机启动行为。")}</p>
+                  </div>
                 </div>
-              </div>
-              <SettingSwitchRow
-                id="use_filters"
-                title={t("启用过滤规则与黑名单")}
-                description={t("关闭后仅执行 DNS 转发与重写，不拦截黑名单域名。")}
-                checked={config.use_filters}
-                onChange={(checked) => updateConfig((prev) => ({ ...prev, use_filters: checked }))}
-              />
-              <SettingSwitchRow
-                id="enabled"
-                title={t("启动后台服务时自动运行 DNS")}
-                checked={config.enabled}
-                onChange={(checked) => updateConfig((prev) => ({ ...prev, enabled: checked }))}
-              />
-              {isDesktop && (
                 <SettingSwitchRow
-                  id="launch_at_startup"
-                  title={t("开机时启动桌面应用")}
-                  checked={config.launch_at_startup}
-                  onChange={(checked) => updateConfig((prev) => ({ ...prev, launch_at_startup: checked }))}
+                  id="use_filters"
+                  title={t("启用过滤规则与黑名单")}
+                  description={t("关闭后仅执行 DNS 转发与重写，不拦截黑名单域名。")}
+                  checked={config.use_filters}
+                  onChange={(checked) => updateConfig((prev) => ({ ...prev, use_filters: checked }))}
                 />
-              )}
-              <div className="field">
-                <span className="field-label">{t("过滤器自动更新间隔")}</span>
-                <CustomSelect
-                  value={String(config.filter_update_interval_hours)}
-                  options={[
-                    { value: "6", label: t("6 小时") },
-                    { value: "12", label: t("12 小时") },
-                    { value: "24", label: t("24 小时") },
-                    { value: "72", label: t("3 天") },
-                    { value: "168", label: t("7 天") },
-                  ]}
-                  onChange={(val) =>
-                    updateConfig((prev) => ({ ...prev, filter_update_interval_hours: Number(val) }))
-                  }
+                <SettingSwitchRow
+                  id="enabled"
+                  title={t("启动后台服务时自动运行 DNS")}
+                  checked={config.enabled}
+                  onChange={(checked) => updateConfig((prev) => ({ ...prev, enabled: checked }))}
                 />
-              </div>
-            </section>
+                {isDesktop && (
+                  <SettingSwitchRow
+                    id="launch_at_startup"
+                    title={t("开机时启动桌面应用")}
+                    checked={config.launch_at_startup}
+                    onChange={(checked) => updateConfig((prev) => ({ ...prev, launch_at_startup: checked }))}
+                  />
+                )}
+                <div className="field">
+                  <span className="field-label">{t("过滤器自动更新间隔")}</span>
+                  <CustomSelect
+                    value={String(config.filter_update_interval_hours)}
+                    options={[
+                      { value: "6", label: t("6 小时") },
+                      { value: "12", label: t("12 小时") },
+                      { value: "24", label: t("24 小时") },
+                      { value: "72", label: t("3 天") },
+                      { value: "168", label: t("7 天") },
+                    ]}
+                    onChange={(val) =>
+                      updateConfig((prev) => ({ ...prev, filter_update_interval_hours: Number(val) }))
+                    }
+                  />
+                </div>
+              </section>
+            ) : (
+              <ConfigUnavailablePanel compact />
+            )}
           </div>
 
           {/* 后台服务与系统 DNS 接管 */}
@@ -446,188 +513,227 @@ export function SettingsAboutView() {
               <div className="panel-header-copy">
                 <h2>{t("系统服务与本机 DNS 接管")}</h2>
                 <p>
-                  {os === "macos"
-                    ? t("由 macOS root LaunchDaemon 统一管理 53 端口监听与网络服务 DNS 事务接管/恢复。")
-                    : os === "windows"
-                      ? t("由 Windows 系统服务独立运行，关闭界面也不会中断解析；接管前自动按网卡备份原 DNS。")
-                      : t("由 Linux 系统服务管理宿主 DNS 事务与恢复。")}
+                  {!os
+                    ? t("正在识别运行平台与系统集成能力…")
+                    : os === "macos"
+                      ? t("由 macOS root LaunchDaemon 统一管理 53 端口监听与网络服务 DNS 事务接管/恢复。")
+                      : os === "windows"
+                        ? t("由 Windows 系统服务独立运行，关闭界面也不会中断解析；接管前自动按网卡备份原 DNS。")
+                        : t("由 Linux 系统服务管理宿主 DNS 事务与恢复。")}
                 </p>
               </div>
             </div>
 
-            {isDesktop && (os === "windows" || os === "macos") && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 16,
-                  flexWrap: "wrap",
-                  padding: "12px 14px",
-                  borderRadius: 10,
-                  border: "1px solid var(--border-subtle)",
-                  background: "var(--bg-surface-subtle)",
-                }}
-              >
-                <div className="stack-sm" style={{ gap: 3 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <strong>{os === "macos" ? t("macOS DNS 后台服务") : t("Windows DNS 系统服务")}</strong>
-                    <StatusBadge
-                      tone={
-                        (os === "windows" && windowsService?.ready) || (os === "macos" && macosService?.enabled && !macosService.needsRepair)
-                          ? "success"
-                          : "warning"
-                      }
-                    >
-                      {os === "windows"
-                        ? windowsService?.ready
-                          ? t("运行就绪 v{p0}", { p0: windowsService.serviceVersion ?? windowsService.expectedVersion })
-                          : windowsService?.installed
-                            ? t("需要修复")
-                            : t("未安装")
-                        : macosService?.requiresApproval
-                          ? t("等待系统设置批准")
-                          : macosService?.blockedByLaunchd
-                            ? t("启动约束失效")
-                            : macosService?.enabled
-                              ? t("已启用 v{p0}", { p0: macosService.serviceVersion ?? macosService.expectedVersion })
-                              : t("未注册")}
-                    </StatusBadge>
-                  </div>
-                  <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                    {os === "macos"
-                      ? t("通过 SMAppService 注册为系统级 LaunchDaemon，首次安装需在“登录项与扩展”中批准。")
-                      : windowsService?.diagnostic || t("在系统启动阶段自动守护 53 端口，支持异常自动拉起。")}
-                  </span>
-                </div>
-
-                <div className="btn-group">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={serviceBusy}
-                    onClick={() => void handleInstallService()}
-                  >
-                    {t("安装或修复")}
-                  </button>
-                  {os === "macos" && macosService?.requiresApproval && (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void openMacosServiceSettings()}
-                    >
-                      {t("打开系统设置")}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    disabled={serviceBusy}
-                    onClick={() => void handleUninstallService()}
-                  >
-                    {t("卸载服务")}
-                  </button>
-                </div>
+            {!os ? (
+              <div className="stack-sm" aria-busy="true">
+                <div className="skeleton-line" style={{ width: "36%" }} />
+                <div className="skeleton-line" style={{ width: "70%" }} />
               </div>
-            )}
-
-            {/* 系统 DNS 接管区（Windows / macOS / Linux 统一体验） */}
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 16,
-                flexWrap: "wrap",
-                padding: "12px 14px",
-                borderRadius: 10,
-                border: "1px solid var(--border-subtle)",
-                background: "var(--bg-surface-subtle)",
-              }}
-            >
-              <div className="stack-sm" style={{ gap: 3 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <strong>{t("本机系统 DNS 接管")}</strong>
-                  {os === "windows" && (
-                    <StatusBadge tone={windowsSystemDns?.inEffect ? "success" : "neutral"}>
-                      {windowsSystemDns?.inEffect ? t("已接管") : t("未接管")}
-                    </StatusBadge>
-                  )}
-                  {os === "macos" && (
-                    <StatusBadge
-                      tone={
-                        macosSystemDns?.conflict
-                          ? "warning"
-                          : macosSystemDns?.inEffect
-                            ? "success"
-                            : "neutral"
-                      }
-                    >
-                      {macosSystemDns?.conflict
-                        ? t("存在外部冲突")
-                        : macosSystemDns?.inEffect
-                          ? t("已接管")
-                          : t("未接管")}
-                    </StatusBadge>
-                  )}
-                  {os === "linux" && (
-                    <StatusBadge tone={linuxSystemDns?.effective ? "success" : "neutral"}>
-                      {!linuxSystemDns?.supported
-                        ? t("容器模式不支持")
-                        : linuxSystemDns.effective
-                          ? t("已接管")
-                          : t("未接管")}
-                    </StatusBadge>
-                  )}
-                </div>
-                <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-                  {os === "macos"
-                    ? macosSystemDns?.message || t("自动发现活动的 Wi-Fi/以太网网络服务并事务化备份原始 DNS 配置。")
-                    : os === "windows"
-                      ? windowsSystemDns?.adapters.length
-                        ? t("当前受管网卡：{p0}", { p0: windowsSystemDns.adapters.join("、") })
-                        : t("按物理网卡分别保存原 DNS，支持一键接管与按原配置/预设安全恢复。")
-                      : linuxSystemDns?.message || t("通过事务备份管理 systemd-resolved 与 /etc/resolv.conf。")}
-                </span>
-              </div>
-
-              <div className="btn-group">
-                {(os !== "linux" || linuxSystemDns?.supported) && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={sysDnsBusy}
-                    onClick={() => void handleTakeOverSystemDns()}
-                  >
-                    {t("接管 DNS")}
-                  </button>
-                )}
-                {(os !== "linux" ||
-                  linuxSystemDns?.supported ||
-                  linuxSystemDns?.desired ||
-                  linuxSystemDns?.pending ||
-                  linuxSystemDns?.conflict) && (
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={sysDnsBusy}
-                    onClick={() => {
-                      if (os === "linux") {
-                        void handleRestoreLinuxSystemDns();
-                      } else {
-                        setSystemDnsFallbackOpen(true);
-                      }
+            ) : (
+              <>
+                {isDesktop && (os === "windows" || os === "macos") && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 16,
+                      flexWrap: "wrap",
+                      padding: "12px 14px",
+                      borderRadius: 10,
+                      border: "1px solid var(--border-subtle)",
+                      background: "var(--bg-surface-subtle)",
                     }}
                   >
-                    {t("恢复 / 切换 DNS")}
-                  </button>
+                    <div className="stack-sm" style={{ gap: 3 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <strong>{os === "macos" ? t("macOS DNS 后台服务") : t("Windows DNS 系统服务")}</strong>
+                        <StatusBadge
+                          tone={
+                            !serviceStatusReady
+                              ? "neutral"
+                              : effectiveService.ready
+                                ? "success"
+                                : "warning"
+                          }
+                        >
+                          {!serviceStatusReady
+                            ? t("读取中")
+                            : os === "windows"
+                              ? effectiveService.ready
+                                ? t("运行就绪 v{p0}", {
+                                    p0:
+                                      effectiveService.serviceVersion ??
+                                      effectiveService.expectedVersion,
+                                  })
+                                : effectiveService.installed
+                                  ? t("需要修复")
+                                  : t("未安装")
+                              : effectiveService.requiresApproval
+                                ? t("等待系统设置批准")
+                                : effectiveService.blockedByLaunchd
+                                  ? t("启动约束失效")
+                                  : effectiveService.ready
+                                    ? t("已启用 v{p0}", {
+                                        p0:
+                                          effectiveService.serviceVersion ??
+                                          effectiveService.expectedVersion,
+                                      })
+                                    : effectiveService.needsRepair
+                                      ? t("需要修复")
+                                      : t("未注册")}
+                        </StatusBadge>
+                      </div>
+                      <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                        {os === "macos"
+                          ? t("通过 SMAppService 注册为系统级 LaunchDaemon，首次安装需在“登录项与扩展”中批准。")
+                          : effectiveService.diagnostic || t("在系统启动阶段自动守护 53 端口，支持异常自动拉起。")}
+                      </span>
+                    </div>
+
+                    <div className="btn-group">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={serviceBusy || !serviceStatusReady}
+                        onClick={() => void handleInstallService()}
+                      >
+                        {t("安装或修复")}
+                      </button>
+                      {os === "macos" && effectiveService.requiresApproval && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void openMacosServiceSettings()}
+                        >
+                          {t("打开系统设置")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={serviceBusy || !canUninstallService}
+                        onClick={() => void handleUninstallService()}
+                      >
+                        {t("卸载服务")}
+                      </button>
+                    </div>
+                  </div>
                 )}
-              </div>
-            </div>
+
+                {/* 系统 DNS 接管区（Windows / macOS / Linux 统一体验） */}
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 16,
+                    flexWrap: "wrap",
+                    padding: "12px 14px",
+                    borderRadius: 10,
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--bg-surface-subtle)",
+                  }}
+                >
+                  <div className="stack-sm" style={{ gap: 3 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <strong>{t("本机系统 DNS 接管")}</strong>
+                      {os === "windows" && (
+                        <StatusBadge tone={windowsSystemDns?.inEffect ? "success" : "neutral"}>
+                          {windowsSystemDns === null
+                            ? t("待连接")
+                            : windowsSystemDns.inEffect
+                              ? t("已接管")
+                              : t("未接管")}
+                        </StatusBadge>
+                      )}
+                      {os === "macos" && (
+                        <StatusBadge
+                          tone={
+                            macosSystemDns?.conflict
+                              ? "warning"
+                              : macosSystemDns?.inEffect
+                                ? "success"
+                                : "neutral"
+                          }
+                        >
+                          {macosSystemDns === null
+                            ? t("待连接")
+                            : macosSystemDns.conflict
+                              ? t("存在外部冲突")
+                              : macosSystemDns.inEffect
+                                ? t("已接管")
+                                : t("未接管")}
+                        </StatusBadge>
+                      )}
+                      {os === "linux" && (
+                        <StatusBadge tone={linuxSystemDns?.effective ? "success" : "neutral"}>
+                          {linuxSystemDns === null
+                            ? t("待连接")
+                            : !linuxSystemDns.supported
+                              ? t("容器模式不支持")
+                              : linuxSystemDns.effective
+                                ? t("已接管")
+                                : t("未接管")}
+                        </StatusBadge>
+                      )}
+                    </div>
+                    <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      {os === "macos"
+                        ? macosSystemDns?.message || t("自动发现活动的 Wi-Fi/以太网网络服务并事务化备份原始 DNS 配置。")
+                        : os === "windows"
+                          ? windowsSystemDns?.adapters.length
+                            ? t("当前受管网卡：{p0}", { p0: windowsSystemDns.adapters.join("、") })
+                            : t("按物理网卡分别保存原 DNS，支持一键接管与按原配置/预设安全恢复。")
+                          : linuxSystemDns?.message || t("通过事务备份管理 systemd-resolved 与 /etc/resolv.conf。")}
+                    </span>
+                  </div>
+
+                  <div className="btn-group">
+                    {(os !== "linux" || linuxSystemDns?.supported) && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={sysDnsBusy || configMutationBusy || !canTakeOverSystemDns}
+                        onClick={() => void handleTakeOverSystemDns()}
+                      >
+                        {t("接管 DNS")}
+                      </button>
+                    )}
+                    {(os !== "linux" ||
+                      linuxSystemDns?.supported ||
+                      linuxSystemDns?.desired ||
+                      linuxSystemDns?.pending ||
+                      linuxSystemDns?.conflict) && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={
+                          sysDnsBusy ||
+                          configMutationBusy ||
+                          (os !== "linux" && !canTakeOverSystemDns && windowsSystemDns === null && macosSystemDns === null)
+                        }
+                        onClick={() => {
+                          if (os === "linux") {
+                            void handleRestoreLinuxSystemDns();
+                          } else {
+                            setSystemDnsFallbackOpen(true);
+                          }
+                        }}
+                      >
+                        {t("恢复 / 切换 DNS")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
           </section>
 
           {/* 数据目录、缓存、监控 API 与备份 */}
-          <div className="grid-2">
+          {config && (
+            <>
+              <div className="grid-2">
             <section className="surface-panel">
               <div className="panel-header">
                 <div className="panel-header-copy">
@@ -767,7 +873,7 @@ export function SettingsAboutView() {
               )}
 
               <div className="btn-group">
-                <button type="button" className="btn" onClick={() => void handleClearFilterCache()}>
+                <button type="button" className="btn" disabled={configMutationBusy} onClick={() => void handleClearFilterCache()}>
                   <Trash2 size={14} />
                   {t("清理规则编译缓存")}
                 </button>
@@ -775,7 +881,12 @@ export function SettingsAboutView() {
                   <Download size={14} />
                   {t("导出配置")}
                 </button>
-                <button type="button" className="btn" onClick={() => void handleImportConfig()}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={backupRestoreDisabled}
+                  onClick={() => void handleImportConfig()}
+                >
                   <Upload size={14} />
                   {t("恢复配置")}
                 </button>
@@ -887,6 +998,8 @@ export function SettingsAboutView() {
               </label>
             </section>
           </div>
+            </>
+          )}
         </div>
       )}
 
@@ -1003,7 +1116,11 @@ export function SettingsAboutView() {
                 <div className="kv-row">
                   <dt>{t("DNS 核心")}</dt>
                   <dd className="mono">
-                    {status?.running ? t("运行中 · {p0}", { p0: status.listen_addr }) : t("已停止")}
+                    {runtimeStatusUnknown
+                      ? initialLoading ? t("读取中") : t("状态未知")
+                      : effectiveService.unavailable
+                        ? t("等待服务就绪")
+                        : dnsRunning ? t("运行中 · {p0}", { p0: listenAddress }) : t("已停止")}
                   </dd>
                 </div>
               </dl>

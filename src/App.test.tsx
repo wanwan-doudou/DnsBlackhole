@@ -2,8 +2,8 @@
  * @vitest-environment happy-dom
  * @vitest-environment-options { "url": "http://localhost/?preview=windows" }
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
 import { setLocalePreference } from "./i18n";
 import { AppProvider } from "./store/AppContext";
@@ -25,6 +25,11 @@ function installMatchMediaStub() {
 }
 
 describe("桌面平台 React UI 核心交互集成测试", () => {
+  beforeAll(() => {
+    // 共享 CI 机高并发执行时，首次懒加载并转译次级视图模块可能超过默认 1000ms。
+    configure({ asyncUtilTimeout: 5000 });
+  });
+
   beforeEach(() => {
     installMatchMediaStub();
     window.localStorage.clear();

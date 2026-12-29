@@ -109,9 +109,11 @@ const UPSERT_HOURLY_STAT_SQL: &str = "
             client_bytes_out,
             upstream_bytes_out,
             upstream_bytes_in,
-            cache_saved_bytes
+            cache_saved_bytes,
+            cache_hits,
+            cache_misses
         )
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
     ON CONFLICT(hour, dimension, value) DO UPDATE SET
         queries = queries + excluded.queries,
         blocked = blocked + excluded.blocked,
@@ -124,7 +126,9 @@ const UPSERT_HOURLY_STAT_SQL: &str = "
         client_bytes_out = client_bytes_out + excluded.client_bytes_out,
         upstream_bytes_out = upstream_bytes_out + excluded.upstream_bytes_out,
         upstream_bytes_in = upstream_bytes_in + excluded.upstream_bytes_in,
-        cache_saved_bytes = cache_saved_bytes + excluded.cache_saved_bytes";
+        cache_saved_bytes = cache_saved_bytes + excluded.cache_saved_bytes,
+        cache_hits = cache_hits + excluded.cache_hits,
+        cache_misses = cache_misses + excluded.cache_misses";
 const UPSERT_LIFETIME_STAT_SQL: &str = "
     INSERT INTO dashboard_summary_stats
         (
@@ -143,10 +147,12 @@ const UPSERT_LIFETIME_STAT_SQL: &str = "
             upstream_bytes_out,
             upstream_bytes_in,
             cache_saved_bytes,
+            cache_hits,
+            cache_misses,
             first_seen_at,
             last_seen_at
         )
-    VALUES ('all', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
+    VALUES ('all', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
     ON CONFLICT(scope, dimension, value) DO UPDATE SET
         queries = queries + excluded.queries,
         blocked = blocked + excluded.blocked,
@@ -160,6 +166,8 @@ const UPSERT_LIFETIME_STAT_SQL: &str = "
         upstream_bytes_out = upstream_bytes_out + excluded.upstream_bytes_out,
         upstream_bytes_in = upstream_bytes_in + excluded.upstream_bytes_in,
         cache_saved_bytes = cache_saved_bytes + excluded.cache_saved_bytes,
+        cache_hits = cache_hits + excluded.cache_hits,
+        cache_misses = cache_misses + excluded.cache_misses,
         first_seen_at = MIN(first_seen_at, excluded.first_seen_at),
         last_seen_at = MAX(last_seen_at, excluded.last_seen_at)";
 const READ_CONNECTION_POOL_SIZE: usize = 4;
@@ -198,6 +206,8 @@ struct DashboardTotals {
     forwarded: u64,
     failed: u64,
     traffic: TrafficTotals,
+    cache_hits: u64,
+    cache_misses: u64,
     started_at: Option<u64>,
     ended_at: Option<u64>,
 }
@@ -218,6 +228,8 @@ struct StatDelta {
     requests: u64,
     latency_total_ms: u64,
     latency_samples: u64,
+    cache_hits: u64,
+    cache_misses: u64,
     traffic: TrafficTotals,
 }
 
@@ -302,6 +314,15 @@ impl WalCheckpointResult {
     }
 }
 
+/// 本条查询经过内存缓存查找时的真实结果；只累计到统计表，不逐条落盘。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheLookupOutcome {
+    #[default]
+    NotChecked,
+    Hit,
+    Miss,
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryLogEntry {
     pub domain: String,
@@ -325,6 +346,8 @@ pub struct QueryLogEntry {
     pub allowlist_rule: Option<String>,
     /// 这条查询搬运的 DNS 报文字节。只累计到统计表，不逐条写进查询日志。
     pub traffic: TrafficTotals,
+    /// 本条查询的缓存查找结果，与 `DnsCacheStore::lookup` 统计口径一致。
+    pub cache_outcome: CacheLookupOutcome,
 }
 
 impl QueryLogEntry {
@@ -352,6 +375,7 @@ impl QueryLogEntry {
             important_overrode: false,
             allowlist_rule: None,
             traffic,
+            cache_outcome: CacheLookupOutcome::NotChecked,
         }
     }
 }
@@ -422,6 +446,8 @@ pub struct LogStats {
     pub blocked: u64,
     pub forwarded: u64,
     pub failed: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
     pub query_domains: HashMap<String, u64>,
     pub blocked_domains: HashMap<String, u64>,
     pub client_requests: HashMap<String, u64>,
@@ -945,6 +971,7 @@ mod tests {
             important_overrode: false,
             allowlist_rule: None,
             traffic: TrafficTotals::default(),
+            cache_outcome: CacheLookupOutcome::NotChecked,
         }
     }
 
@@ -1197,6 +1224,7 @@ mod tests {
     fn traffic_bytes_accumulate_into_dashboard_totals() {
         let db = Database::open_in_memory().expect("db should open");
         let mut forwarded = sample_query_log("forward.example");
+        forwarded.cache_outcome = CacheLookupOutcome::Miss;
         forwarded.traffic = TrafficTotals {
             client_bytes_in: 40,
             client_bytes_out: 120,
@@ -1207,6 +1235,7 @@ mod tests {
         let mut cached = sample_query_log("cache.example");
         cached.response_source = "cache".into();
         cached.forwarded = false;
+        cached.cache_outcome = CacheLookupOutcome::Hit;
         cached.traffic = TrafficTotals {
             client_bytes_in: 30,
             client_bytes_out: 90,
@@ -1214,13 +1243,23 @@ mod tests {
             upstream_bytes_in: 0,
             cache_saved_bytes: 120,
         };
-        db.insert_query_logs(&[(forwarded, false), (cached, false)])
+        let mut blocked = sample_query_log("blocked.example");
+        blocked.response_source = "blocked".into();
+        blocked.blocked = true;
+        blocked.forwarded = false;
+        blocked.cache_outcome = CacheLookupOutcome::NotChecked;
+        db.insert_query_logs(&[(forwarded, false), (cached, false), (blocked, false)])
             .expect("logs should insert");
 
         for hours in [24, 0] {
             let stats = db.log_stats(hours).expect("stats should load");
             let traffic = stats.traffic_totals;
-            assert_eq!(stats.queries, 2, "保留 {hours} 小时时查询数应完整");
+            assert_eq!(stats.queries, 3, "保留 {hours} 小时时查询数应完整");
+            assert_eq!(stats.cache_hits, 1, "保留 {hours} 小时时缓存命中数应持久化");
+            assert_eq!(
+                stats.cache_misses, 1,
+                "保留 {hours} 小时时缓存未命中数应持久化"
+            );
             assert_eq!(traffic.client_bytes_in, 70);
             assert_eq!(traffic.client_bytes_out, 210);
             assert_eq!(traffic.upstream_bytes_out, 40);
@@ -1228,6 +1267,15 @@ mod tests {
             // 命中缓存省下的是本该走的那一趟上游往返，不参与实际流量。
             assert_eq!(traffic.cache_saved_bytes, 120);
         }
+
+        // 重建永久统计（如保留期切换或清理维护）必须保留 cache_hits / cache_misses。
+        {
+            let conn = db.lock().expect("db lock should succeed");
+            rebuild_lifetime_statistics(&conn, None).expect("rebuild should succeed");
+        }
+        let rebuilt = db.log_stats(0).expect("rebuilt lifetime stats should load");
+        assert_eq!(rebuilt.cache_hits, 1);
+        assert_eq!(rebuilt.cache_misses, 1);
     }
 
     #[test]
@@ -1411,6 +1459,7 @@ mod tests {
                     important_overrode: false,
                     allowlist_rule: None,
                     traffic: TrafficTotals::default(),
+                    cache_outcome: CacheLookupOutcome::NotChecked,
                 },
                 true,
             ),
@@ -1445,6 +1494,7 @@ mod tests {
                     important_overrode: false,
                     allowlist_rule: None,
                     traffic: TrafficTotals::default(),
+                    cache_outcome: CacheLookupOutcome::NotChecked,
                 },
                 true,
             ),
@@ -2180,6 +2230,7 @@ mod tests {
             important_overrode: false,
             allowlist_rule: None,
             traffic: TrafficTotals::default(),
+            cache_outcome: CacheLookupOutcome::NotChecked,
         };
 
         db.insert_query_events(&[QueryPersistenceEntry {
@@ -3101,6 +3152,7 @@ mod tests {
                     important_overrode: false,
                     allowlist_rule: None,
                     traffic: TrafficTotals::default(),
+                    cache_outcome: CacheLookupOutcome::NotChecked,
                 },
                 anonymize_client_ip: false,
                 persist_log: true,
@@ -3150,6 +3202,7 @@ mod tests {
             important_overrode: false,
             allowlist_rule: None,
             traffic: TrafficTotals::default(),
+            cache_outcome: CacheLookupOutcome::NotChecked,
         };
 
         db.insert_query_logs(&[(sample("a.example.com"), true)])

@@ -12,6 +12,7 @@
 
 mod config_ops;
 mod filter_ops;
+mod filter_tasks;
 mod health;
 mod insights;
 mod query_ops;
@@ -27,6 +28,7 @@ pub(crate) use query_ops::*;
 pub(crate) use runtime_ops::*;
 
 use std::{
+    collections::VecDeque,
     net::IpAddr,
     path::PathBuf,
     sync::{
@@ -60,6 +62,8 @@ const FILTER_AUTO_UPDATE_MAX_BACKOFF_SECONDS: u64 = 6 * 3600;
 pub(crate) struct AppState {
     ptr_cache: dns::PtrCache,
     config: Mutex<AppConfig>,
+    // 仅在运行时热替换/重启应用成功后推进，避免并发 get_config 读到随后可能回滚的未提交配置。
+    committed_config: Mutex<AppConfig>,
     server: Mutex<Option<DnsServer>>,
     effective_summary: Mutex<RuleSummary>,
     stats: Arc<Mutex<DnsStats>>,
@@ -71,7 +75,8 @@ pub(crate) struct AppState {
     last_error: Mutex<Option<String>>,
     // 手动更新与自动更新共用，避免并发下载清单互相踩踏
     filter_update_lock: Mutex<()>,
-    filter_update_progress: Mutex<FilterUpdateProgressState>,
+    filter_updates: Mutex<filter_tasks::FilterUpdates>,
+    config_revision: AtomicU64,
     filter_update_cancel: AtomicBool,
     protection_paused_until: Arc<AtomicU64>,
     // 启停、配置保存和规则热替换串行执行，避免后台初始化与用户操作互相覆盖
@@ -94,6 +99,11 @@ struct CachedLogStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FilterUpdateResult {
+    #[serde(default)]
+    pub(crate) task_id: Option<String>,
+    // 旧服务没有提交凭据，保守按未确认处理，绝不凭成功返回丢弃草稿。
+    #[serde(default)]
+    pub(crate) config_committed: bool,
     pub(crate) status: RuntimeStatus,
     pub(crate) updated: usize,
     pub(crate) failed: usize,
@@ -109,6 +119,43 @@ pub(crate) struct FilterUpdateProgressState {
     pub(crate) updated: usize,
     pub(crate) failed: usize,
     pub(crate) cancel_requested: bool,
+    /// 当前运行中的手动清单更新任务 ID（自动更新或旧版调用方为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id: Option<String>,
+    /// 当前任务是否已完成配置提交（save_config_blocking 已成功落盘）。
+    #[serde(default)]
+    pub(crate) config_committed: bool,
+    /// 最近一次结束的手动清单更新任务 ID，供前端在超时/断连后确认归属与提交结果。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_finished_task_id: Option<String>,
+    /// 最近一次结束任务是否已提交配置。
+    #[serde(default)]
+    pub(crate) last_finished_config_committed: bool,
+    /// 最近一次结束任务是否正常结束（含用户取消），而非提交/下载/发布异常中断。
+    #[serde(default)]
+    pub(crate) last_finished_succeeded: bool,
+    #[serde(default)]
+    pub(crate) recent_tasks: VecDeque<FilterUpdateTask>,
+    /// 仅在服务端已原子作废未送达请求的登记凭据时返回。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) closed_task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FilterTaskPhase {
+    Queued,
+    Running,
+    Finished,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FilterUpdateTask {
+    pub(crate) task_id: String,
+    pub(crate) phase: FilterTaskPhase,
+    pub(crate) cancel_requested: bool,
+    pub(crate) config_committed: bool,
+    pub(crate) succeeded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +249,7 @@ impl AppState {
         };
         let state = Self {
             ptr_cache: Default::default(),
+            committed_config: Mutex::new(config.clone()),
             config: Mutex::new(config),
             server: Mutex::new(None),
             effective_summary: Mutex::new(effective_summary),
@@ -213,7 +261,8 @@ impl AppState {
             last_prune_at: Mutex::new(0),
             last_error: Mutex::new(None),
             filter_update_lock: Mutex::new(()),
-            filter_update_progress: Mutex::new(FilterUpdateProgressState::default()),
+            filter_updates: Mutex::default(),
+            config_revision: AtomicU64::new(0),
             filter_update_cancel: AtomicBool::new(false),
             protection_paused_until: Arc::new(AtomicU64::new(0)),
             runtime_update_lock: Mutex::new(()),
@@ -277,50 +326,21 @@ impl AppState {
             .map_err(|_| "读取配置失败".into())
     }
 
-    pub(crate) fn filter_update_progress(&self) -> Result<FilterUpdateProgressState, String> {
-        self.filter_update_progress
+    pub(crate) fn committed_config(&self) -> Result<AppConfig, String> {
+        self.committed_config
             .lock()
-            .map(|progress| progress.clone())
-            .map_err(|_| "读取过滤器更新进度失败".into())
+            .map(|config| config.clone())
+            .map_err(|_| "读取已提交配置失败".into())
     }
 
-    pub(crate) fn request_filter_update_cancel(&self) -> Result<FilterUpdateProgressState, String> {
-        self.filter_update_cancel.store(true, Ordering::Release);
-        let mut progress = self
-            .filter_update_progress
+    pub(crate) fn commit_config(&self, config: AppConfig) -> Result<(), String> {
+        let mut current = self
+            .committed_config
             .lock()
-            .map_err(|_| "写入过滤器取消状态失败".to_string())?;
-        if progress.running {
-            progress.cancel_requested = true;
-        }
-        Ok(progress.clone())
-    }
-
-    fn begin_filter_update(&self) {
-        self.filter_update_cancel.store(false, Ordering::Release);
-        if let Ok(mut progress) = self.filter_update_progress.lock() {
-            *progress = FilterUpdateProgressState {
-                running: true,
-                ..FilterUpdateProgressState::default()
-            };
-        }
-    }
-
-    fn record_filter_update_progress(&self, update: filters::FilterUpdateProgress) {
-        if let Ok(mut progress) = self.filter_update_progress.lock() {
-            progress.total = update.total;
-            progress.completed = update.completed;
-            progress.updated = update.updated;
-            progress.failed = update.failed;
-            progress.cancel_requested = self.filter_update_cancel.load(Ordering::Acquire);
-        }
-    }
-
-    fn finish_filter_update(&self) {
-        if let Ok(mut progress) = self.filter_update_progress.lock() {
-            progress.running = false;
-            progress.cancel_requested = self.filter_update_cancel.load(Ordering::Acquire);
-        }
+            .map_err(|_| "写入已提交配置失败")?;
+        *current = config;
+        self.config_revision.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     fn replace_config(&self, config: AppConfig) -> Result<(), String> {
@@ -509,6 +529,8 @@ impl AppState {
             };
             if let Err(error) = recovery {
                 failures.push(error);
+            } else if let Err(error) = self.commit_config(previous.clone()) {
+                failures.push(error);
             }
         }
         failures
@@ -550,6 +572,10 @@ impl AppState {
             .lock()
             .map(|stats| stats.clone())
             .unwrap_or_default();
+        let mut log_stats_window_hours = None;
+        let mut stats_source = None;
+        let mut log_stats_error = None;
+        let mut persisted_cache_counts: Option<(u64, u64)> = None;
         if config.statistics_enabled && include_log_stats {
             if force_log_stats
                 && let Ok(server) = self.server.lock()
@@ -562,10 +588,15 @@ impl AppState {
                 resolve_statistics_hours(statistics_hours, config.statistics_retention_hours);
             match self.cached_log_stats(statistics_hours, force_log_stats) {
                 Ok(log_stats) => {
+                    log_stats_window_hours = Some(statistics_hours);
+                    stats_source = Some("persisted".to_string());
                     stats.queries = log_stats.queries;
                     stats.blocked = log_stats.blocked;
                     stats.forwarded = log_stats.forwarded;
                     stats.failed = log_stats.failed;
+                    stats.cache_hits = log_stats.cache_hits;
+                    stats.cache_misses = log_stats.cache_misses;
+                    persisted_cache_counts = Some((log_stats.cache_hits, log_stats.cache_misses));
                     stats.query_domains = log_stats.query_domains;
                     stats.blocked_domains = log_stats.blocked_domains;
                     stats.client_requests = log_stats.client_requests;
@@ -580,11 +611,16 @@ impl AppState {
                     stats.dashboard_started_at = log_stats.dashboard_started_at;
                     stats.dashboard_ended_at = log_stats.dashboard_ended_at;
                 }
-                Err(error) => self.set_error(Some(error)),
+                Err(error) => {
+                    log_stats_error = Some(error.clone());
+                    self.set_error(Some(error));
+                }
             }
             if force_log_stats {
                 crate::performance::log_service("首页数据", "查询日志统计", log_stats_started);
             }
+        } else {
+            stats_source = Some("runtime".to_string());
         }
         let error = self.last_error.lock().ok().and_then(|error| error.clone());
         let running = if let Ok(server) = self.server.lock() {
@@ -597,9 +633,18 @@ impl AppState {
         } else {
             false
         };
+        if let Some((cache_hits, cache_misses)) = persisted_cache_counts {
+            // 持久化统计开启时，概览的 cache_hits/cache_misses 与所选时间窗口对齐；
+            // 同时保留 runtime_cache_hits/runtime_cache_misses 供 DNS 引擎页查看实时内存缓存。
+            stats.cache_hits = cache_hits;
+            stats.cache_misses = cache_misses;
+        }
 
         let paused_until = active_pause_deadline(&self.protection_paused_until, unix_now());
-        let status = dns::empty_status(&config, running, paused_until, summary, stats, error);
+        let mut status = dns::empty_status(&config, running, paused_until, summary, stats, error);
+        status.log_stats_window_hours = log_stats_window_hours;
+        status.stats_source = stats_source;
+        status.log_stats_error = log_stats_error;
         if force_log_stats {
             crate::performance::log_service("首页数据", "状态快照总计", total_started);
         }
@@ -1336,19 +1381,33 @@ mod tests {
                 ..AppConfig::default()
             };
             state.replace_config(config.clone()).unwrap();
+            state.commit_config(config.clone()).unwrap();
             drop(listener);
             if was_running {
                 state.start_current().unwrap();
             }
             let snapshot = SystemDnsRuntime::capture(&state, &config).unwrap();
             drop(takeover_listener);
-            SystemDnsRuntime {
+            let applied = SystemDnsRuntime {
                 enabled: true,
                 listen_port: takeover_port,
                 was_running: true,
             }
-            .apply(&state)
+            .apply_uncommitted(&state)
             .unwrap();
+            // 接管验证完成并显式提交前，并发 get_config 看到的 committed_config 仍保持原基线。
+            let committed_during_verify = state.committed_config().unwrap();
+            assert_eq!(
+                (
+                    committed_during_verify.enabled,
+                    committed_during_verify.listen_port
+                ),
+                (enabled, original_port)
+            );
+            assert_eq!(
+                (applied.enabled, applied.listen_port),
+                (true, takeover_port)
+            );
 
             let error = snapshot
                 .rollback(&state, || {
@@ -1359,6 +1418,7 @@ mod tests {
             assert_eq!(error, "解析验证失败");
             for restored in [
                 state.current_config().unwrap(),
+                state.committed_config().unwrap(),
                 state.database.load_config().unwrap().unwrap(),
             ] {
                 assert_eq!(
@@ -1619,5 +1679,275 @@ mod tests {
             .expect("后台维护应成功");
 
         assert_eq!(*state.last_prune_at.lock().expect("清理状态应可读取"), now);
+    }
+
+    #[test]
+    fn status_reports_explicit_stats_source_for_persisted_and_runtime_modes() {
+        let (_data_dir, state) = test_state();
+
+        let persisted = state.status_with_log_stats_window(false, true, Some(24));
+        assert_eq!(persisted.stats_source.as_deref(), Some("persisted"));
+        assert_eq!(persisted.log_stats_window_hours, Some(24));
+
+        let mut cfg = state.current_config().expect("配置应可读取");
+        cfg.statistics_enabled = false;
+        state.replace_config(cfg.clone()).expect("写入配置应成功");
+        state.commit_config(cfg).expect("提交配置应成功");
+
+        let runtime = state.status_with_log_stats_window(false, true, Some(24));
+        assert_eq!(runtime.stats_source.as_deref(), Some("runtime"));
+        assert_eq!(runtime.log_stats_window_hours, None);
+        assert_eq!(runtime.log_stats_error, None);
+    }
+
+    #[test]
+    fn status_persists_window_cache_counts_independently_of_runtime_cache() {
+        let (_data_dir, state) = test_state();
+        let make_entry =
+            |domain: &str, source: &str, outcome: crate::database::CacheLookupOutcome| {
+                crate::database::QueryLogEntry {
+                    domain: domain.into(),
+                    query_type: 1,
+                    query_class: 1,
+                    transport: "udp".into(),
+                    response_source: source.into(),
+                    response: None,
+                    client_ip: Some("192.168.1.9".into()),
+                    blocked: false,
+                    forwarded: source == "upstream",
+                    failed: false,
+                    upstream_server: (source == "upstream").then(|| "1.1.1.1:53".into()),
+                    upstream_duration_ms: (source == "upstream").then_some(15),
+                    processing_duration_ms: 2.0,
+                    error: None,
+                    matched_rule: None,
+                    rule_source: None,
+                    rule_type: None,
+                    important_overrode: false,
+                    allowlist_rule: None,
+                    traffic: crate::dns::TrafficTotals::default(),
+                    cache_outcome: outcome,
+                }
+            };
+
+        state
+            .database
+            .insert_query_logs(&[
+                (
+                    make_entry(
+                        "hit1.example",
+                        "cache",
+                        crate::database::CacheLookupOutcome::Hit,
+                    ),
+                    false,
+                ),
+                (
+                    make_entry(
+                        "hit2.example",
+                        "cache",
+                        crate::database::CacheLookupOutcome::Hit,
+                    ),
+                    false,
+                ),
+                (
+                    make_entry(
+                        "miss.example",
+                        "upstream",
+                        crate::database::CacheLookupOutcome::Miss,
+                    ),
+                    false,
+                ),
+            ])
+            .expect("测试查询日志应写入成功");
+        state.invalidate_log_stats_cache();
+
+        // 即使当前服务未启动或内存缓存刚清空（runtime_cache_* = 0），持久化窗口仍返回历史命中与未命中。
+        for hours in [Some(24), Some(0)] {
+            let status = state.status_with_log_stats_window(true, true, hours);
+            assert_eq!(status.stats_source.as_deref(), Some("persisted"));
+            assert_eq!(status.stats.cache_hits, 2);
+            assert_eq!(status.stats.cache_misses, 1);
+            assert_eq!(status.stats.runtime_cache_hits, 0);
+            assert_eq!(status.stats.runtime_cache_misses, 0);
+        }
+    }
+
+    #[test]
+    fn cancellation_is_atomic_across_queue_and_running_publication() {
+        use std::sync::Barrier;
+        let (_dir, state) = test_state();
+        // 精确覆盖发布前、与发布争锁、发布后三种时序，不依赖 sleep 或调度速度。
+        for order in 0..3 {
+            let id = format!("task-{order}");
+            let queued = Barrier::new(2);
+            let published = Barrier::new(2);
+            let cancelled = Barrier::new(2);
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    state.queue_filter_update(Some(&id), None).unwrap();
+                    queued.wait();
+                    if order == 0 {
+                        cancelled.wait();
+                    }
+                    let was_cancelled = state.begin_filter_update(Some(&id)).unwrap();
+                    if order == 2 {
+                        published.wait();
+                    }
+                    if order != 0 {
+                        cancelled.wait();
+                    }
+                    was_cancelled
+                });
+                queued.wait();
+                if order == 2 {
+                    published.wait();
+                }
+                state.request_filter_update_cancel(Some(&id)).unwrap();
+                cancelled.wait();
+                let was_cancelled = worker.join().unwrap();
+                if order != 1 {
+                    assert_eq!(was_cancelled, order == 0);
+                }
+                let snapshot = state.filter_update_progress().unwrap();
+                assert!(snapshot.running && snapshot.cancel_requested);
+                assert!(snapshot.recent_tasks.back().unwrap().cancel_requested);
+                assert!(state.filter_update_cancel.load(Ordering::Acquire));
+                state.finish_filter_update(true);
+            });
+        }
+    }
+
+    #[test]
+    fn queued_task_is_visible_and_cannot_overwrite_newer_config() {
+        use std::sync::Barrier;
+        let (_dir, state) = test_state();
+        let config = AppConfig {
+            enabled: false,
+            listen_port: 5353,
+            ..Default::default()
+        };
+        let ticket = state.prepare_filter_update("queued".into()).unwrap();
+        let lock = state.filter_update_lock.lock().unwrap();
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                update_filters_blocking_with_ticket(
+                    Arc::clone(&state),
+                    config.clone(),
+                    Some(vec![]),
+                    Some("queued".into()),
+                    Some(ticket.clone()),
+                )
+            });
+            start.wait();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let progress = state.filter_update_progress().unwrap();
+                if let Some(task) = progress.recent_tasks.front() {
+                    assert!(!progress.running);
+                    assert_eq!(task.phase, FilterTaskPhase::Queued);
+                    assert_eq!(task.task_id, "queued");
+                    break;
+                }
+                if Instant::now() > deadline {
+                    drop(lock);
+                    panic!("等待更新锁之前必须登记任务");
+                }
+                thread::yield_now();
+            }
+            let snapshot = state.close_filter_update_ticket("queued", &ticket).unwrap();
+            assert!(snapshot.closed_task_id.is_none());
+            assert!(!snapshot.recent_tasks[0].cancel_requested);
+            let newer = AppConfig {
+                listen_port: 5454,
+                ..config.clone()
+            };
+            save_config_blocking(Arc::clone(&state), newer).unwrap();
+            drop(lock);
+            assert!(worker.join().unwrap().unwrap_err().contains("配置已更改"));
+        });
+        assert_eq!(state.committed_config().unwrap().listen_port, 5454);
+        let result = update_filters_blocking_with_task(
+            Arc::clone(&state),
+            state.committed_config().unwrap(),
+            Some(vec![]),
+            Some("next".into()),
+        )
+        .unwrap();
+        assert!(result.config_committed);
+        assert_eq!(result.task_id.as_deref(), Some("next"));
+        let snapshot = state.filter_update_progress().unwrap();
+        assert_eq!(snapshot.last_finished_task_id.as_deref(), Some("next"));
+        assert_eq!(snapshot.recent_tasks[0].phase, FilterTaskPhase::Finished);
+        assert!(!snapshot.recent_tasks[0].succeeded);
+        assert!(!snapshot.recent_tasks[0].config_committed);
+        assert!(snapshot.recent_tasks[1].config_committed);
+        assert!(snapshot.recent_tasks[1].succeeded);
+    }
+
+    #[test]
+    fn filter_task_history_is_bounded_and_never_evicts_live_tasks() {
+        let (_dir, state) = test_state();
+        state.queue_filter_update(Some("waiting"), None).unwrap();
+        state.request_filter_update_cancel(Some("waiting")).unwrap();
+        for n in 0..150 {
+            let id = format!("completed-{n}");
+            state.queue_filter_update(Some(&id), None).unwrap();
+            assert!(!state.begin_filter_update(Some(&id)).unwrap());
+            state.finish_filter_update(true);
+        }
+        let progress = state.filter_update_progress().unwrap();
+        assert_eq!(progress.recent_tasks.len(), 64);
+        assert_eq!(progress.recent_tasks.front().unwrap().task_id, "waiting");
+        assert!(state.begin_filter_update(Some("waiting")).unwrap());
+        state.finish_filter_update(true);
+    }
+
+    #[test]
+    fn filter_update_cancel_by_task_id_is_scoped_and_aborts_queued_task_before_commit() {
+        let (_data_dir, state) = test_state();
+        let original = state.current_config().expect("配置应可读取");
+
+        // 模拟 task-a 正在运行，此时收到 task-b 的取消请求：绝不能误取消 task-a。
+        state.queue_filter_update(Some("task-a"), None).unwrap();
+        assert!(!state.begin_filter_update(Some("task-a")).unwrap());
+        let progress = state
+            .request_filter_update_cancel(Some("task-b"))
+            .expect("取消请求应成功");
+        assert!(!progress.cancel_requested);
+        assert!(!state.filter_update_cancel.load(Ordering::Acquire));
+
+        // 结束 task-a，随后 task-b 执行更新（尝试修改 listen_port=5432）：
+        // 因 task-b 已在排队期间被取消，进入互斥区后直接返回且绝不提交配置。
+        state.finish_filter_update(true);
+        let mut modified = original.clone();
+        modified.listen_port = 5432;
+        let result = update_filters_blocking_with_task(
+            Arc::clone(&state),
+            modified,
+            Some(vec![]),
+            Some("task-b".to_string()),
+        )
+        .expect("预取消任务应干净返回");
+        assert_eq!(result.task_id.as_deref(), Some("task-b"));
+        assert!(!result.config_committed);
+        assert!(result.message.contains("取消"));
+        assert_eq!(
+            state.current_config().expect("配置应可读取").listen_port,
+            original.listen_port
+        );
+        let after = state.filter_update_progress().expect("进度应可读");
+        assert_eq!(after.last_finished_task_id.as_deref(), Some("task-b"));
+        assert!(!after.last_finished_config_committed);
+
+        // 再次对已结束的 task-b 发取消，不得影响后续新启动的 task-c。
+        state.queue_filter_update(Some("task-c"), None).unwrap();
+        assert!(!state.begin_filter_update(Some("task-c")).unwrap());
+        let _ = state
+            .request_filter_update_cancel(Some("task-b"))
+            .expect("旧任务取消应被忽略");
+        assert!(!state.filter_update_cancel.load(Ordering::Acquire));
+        state.finish_filter_update(true);
     }
 }

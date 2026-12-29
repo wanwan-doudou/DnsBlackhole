@@ -61,6 +61,8 @@ fn log_stats_with_connection(conn: &Connection, since_hour: u64) -> Result<LogSt
         blocked: totals.blocked,
         forwarded: totals.forwarded,
         failed: totals.failed,
+        cache_hits: totals.cache_hits,
+        cache_misses: totals.cache_misses,
         query_domains,
         blocked_domains,
         client_requests,
@@ -144,6 +146,8 @@ fn parallel_log_stats(
             blocked: totals.blocked,
             forwarded: totals.forwarded,
             failed: totals.failed,
+            cache_hits: totals.cache_hits,
+            cache_misses: totals.cache_misses,
             query_domains,
             blocked_domains,
             client_requests,
@@ -174,8 +178,10 @@ fn read_dashboard_totals(row: &Row<'_>) -> rusqlite::Result<DashboardTotals> {
             upstream_bytes_in: read_u64(row, 7)?,
             cache_saved_bytes: read_u64(row, 8)?,
         },
-        started_at: read_optional_u64(row, 9)?,
-        ended_at: read_optional_u64(row, 10)?,
+        cache_hits: read_u64(row, 9)?,
+        cache_misses: read_u64(row, 10)?,
+        started_at: read_optional_u64(row, 11)?,
+        ended_at: read_optional_u64(row, 12)?,
     })
 }
 
@@ -186,6 +192,7 @@ fn total_log_counts(conn: &Connection, since_hour: u64) -> Result<DashboardTotal
                 "SELECT queries, blocked, forwarded, failed,
                         client_bytes_in, client_bytes_out,
                         upstream_bytes_out, upstream_bytes_in, cache_saved_bytes,
+                        cache_hits, cache_misses,
                         first_seen_at, last_seen_at
                  FROM dashboard_summary_stats
                  WHERE scope = 'all' AND dimension = 'total' AND value = ''",
@@ -208,6 +215,8 @@ fn total_log_counts(conn: &Connection, since_hour: u64) -> Result<DashboardTotal
             COALESCE(SUM(upstream_bytes_out), 0),
             COALESCE(SUM(upstream_bytes_in), 0),
             COALESCE(SUM(cache_saved_bytes), 0),
+            COALESCE(SUM(cache_hits), 0),
+            COALESCE(SUM(cache_misses), 0),
             MIN(hour) * 3600,
             MAX(hour) * 3600
          FROM statistics_hourly
@@ -229,6 +238,7 @@ pub(super) fn accumulate_hourly_stats(
         had_any = true;
         let entry = &persisted.entry;
         let traffic = entry.traffic;
+        let count_query = !persisted.traffic_only;
         add_stat_delta(
             stats,
             HourlyStatKey {
@@ -237,10 +247,16 @@ pub(super) fn accumulate_hourly_stats(
                 value: String::new(),
             },
             StatDelta {
-                queries: u64::from(!persisted.traffic_only),
-                blocked: u64::from(entry.blocked && !persisted.traffic_only),
-                forwarded: u64::from(entry.forwarded && !persisted.traffic_only),
-                failed: u64::from(entry.failed && !persisted.traffic_only),
+                queries: u64::from(count_query),
+                blocked: u64::from(entry.blocked && count_query),
+                forwarded: u64::from(entry.forwarded && count_query),
+                failed: u64::from(entry.failed && count_query),
+                cache_hits: u64::from(
+                    count_query && entry.cache_outcome == CacheLookupOutcome::Hit,
+                ),
+                cache_misses: u64::from(
+                    count_query && entry.cache_outcome == CacheLookupOutcome::Miss,
+                ),
                 traffic,
                 ..StatDelta::default()
             },
@@ -342,6 +358,8 @@ fn add_stat_delta(
     current.latency_samples = current
         .latency_samples
         .saturating_add(delta.latency_samples);
+    current.cache_hits = current.cache_hits.saturating_add(delta.cache_hits);
+    current.cache_misses = current.cache_misses.saturating_add(delta.cache_misses);
     let traffic = &mut current.traffic;
     traffic.client_bytes_in = traffic
         .client_bytes_in
@@ -382,6 +400,8 @@ pub(super) fn execute_hourly_stat_upsert(
             u64_to_db_i64(delta.traffic.upstream_bytes_out, "统计上游发送字节")?,
             u64_to_db_i64(delta.traffic.upstream_bytes_in, "统计上游接收字节")?,
             u64_to_db_i64(delta.traffic.cache_saved_bytes, "统计缓存节省字节")?,
+            u64_to_db_i64(delta.cache_hits, "统计缓存命中数")?,
+            u64_to_db_i64(delta.cache_misses, "统计缓存未命中数")?,
         ])
         .map_err(|e| format!("写入小时统计失败：{e}"))?;
     Ok(())
@@ -409,6 +429,8 @@ pub(super) fn execute_lifetime_stat_upsert(
             u64_to_db_i64(delta.traffic.upstream_bytes_out, "永久统计上游发送字节")?,
             u64_to_db_i64(delta.traffic.upstream_bytes_in, "永久统计上游接收字节")?,
             u64_to_db_i64(delta.traffic.cache_saved_bytes, "永久统计缓存节省字节")?,
+            u64_to_db_i64(delta.cache_hits, "永久统计缓存命中数")?,
+            u64_to_db_i64(delta.cache_misses, "永久统计缓存未命中数")?,
             u64_to_db_i64(observed_at, "永久统计观测时间")?,
         ])
         .map_err(|e| format!("写入永久统计失败：{e}"))?;

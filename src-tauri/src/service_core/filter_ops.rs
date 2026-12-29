@@ -1,24 +1,48 @@
 use super::*;
 
-struct FilterUpdateProgressGuard<'a>(&'a AppState);
+struct FilterUpdateProgressGuard<'a> {
+    state: &'a AppState,
+    succeeded: bool,
+}
 
 impl Drop for FilterUpdateProgressGuard<'_> {
     fn drop(&mut self) {
-        self.0.finish_filter_update();
+        self.state.finish_filter_update(self.succeeded);
     }
 }
 
 /// 更新启用的远程清单并应用。前端事件通知由调用方处理。
+#[cfg(test)]
 pub(crate) fn update_filters_blocking(
     state: Arc<AppState>,
     config: impl config::SubmittedConfig,
     filter_ids: Option<Vec<String>>,
 ) -> Result<FilterUpdateResult, String> {
+    update_filters_blocking_with_task(state, config, filter_ids, None)
+}
+
+#[cfg(test)]
+pub(crate) fn update_filters_blocking_with_task(
+    state: Arc<AppState>,
+    config: impl config::SubmittedConfig,
+    filter_ids: Option<Vec<String>>,
+    task_id: Option<String>,
+) -> Result<FilterUpdateResult, String> {
+    update_filters_blocking_with_ticket(state, config, filter_ids, task_id, None)
+}
+
+pub(crate) fn update_filters_blocking_with_ticket(
+    state: Arc<AppState>,
+    config: impl config::SubmittedConfig,
+    filter_ids: Option<Vec<String>>,
+    task_id: Option<String>,
+    ticket: Option<String>,
+) -> Result<FilterUpdateResult, String> {
     let scope = match filter_ids {
         Some(ids) => FilterUpdateScope::ManualOnly(ids),
         None => FilterUpdateScope::ManualAll,
     };
-    update_filters_blocking_with_scope(state, config, scope)
+    update_filters_blocking_with_scope(state, config, scope, task_id, ticket)
 }
 
 pub(super) fn update_due_filters_blocking(
@@ -26,26 +50,62 @@ pub(super) fn update_due_filters_blocking(
     config: AppConfig,
     now: u64,
 ) -> Result<FilterUpdateResult, String> {
-    update_filters_blocking_with_scope(state, config, FilterUpdateScope::AutomaticDueAt(now))
+    update_filters_blocking_with_scope(
+        state,
+        config,
+        FilterUpdateScope::AutomaticDueAt(now),
+        None,
+        None,
+    )
 }
 
 fn update_filters_blocking_with_scope(
     state: Arc<AppState>,
     submission: impl config::SubmittedConfig,
     scope: FilterUpdateScope,
+    task_id: Option<String>,
+    ticket: Option<String>,
 ) -> Result<FilterUpdateResult, String> {
-    let _update_guard = state
-        .filter_update_lock
-        .lock()
-        .map_err(|_| "清单更新任务状态异常".to_string())?;
-    // 手动更新沿用“提交当前编辑后更新”的语义，但提交必须发生在下载前。
-    // 自动更新只从服务端取快照，绝不提交调用方的旧配置。
-    if !matches!(scope, FilterUpdateScope::AutomaticDueAt(_)) {
-        save_config_blocking(Arc::clone(&state), submission)?;
+    let revision = state.queue_filter_update(task_id.as_deref(), ticket.as_deref())?;
+    let update_guard = state.filter_update_lock.lock();
+    // 即使更新锁因上次任务异常而损坏，也须为已登记的任务发布失败终态。
+    let pre_cancelled = state.begin_filter_update(task_id.as_deref())?;
+    let mut progress_guard = FilterUpdateProgressGuard {
+        state: &state,
+        succeeded: false,
+    };
+    if update_guard.is_err() {
+        return Err("清单更新任务状态异常".into());
+    }
+    let manual = !matches!(scope, FilterUpdateScope::AutomaticDueAt(_));
+    let cancelled_result = || FilterUpdateResult {
+        task_id: task_id.clone(),
+        config_committed: false,
+        status: state.status(false),
+        updated: 0,
+        failed: 0,
+        cancelled: 0,
+        message: "已取消过滤清单更新".to_string(),
+    };
+    if pre_cancelled {
+        progress_guard.succeeded = true;
+        return Ok(cancelled_result());
+    }
+    if manual {
+        // 和其他配置事务在同一把运行锁内比较修订号并提交，避免旧的排队任务覆盖新配置。
+        let guard = state.lock_config_update()?;
+        if state.filter_update_cancel.load(Ordering::Acquire) {
+            progress_guard.succeeded = true;
+            return Ok(cancelled_result());
+        }
+        if state.config_revision.load(Ordering::Acquire) != revision {
+            return Err("排队期间配置已更改，请重新同步配置后再更新清单".into());
+        }
+        save_config_locked_with_commit(&state, submission, &guard, || {
+            state.mark_filter_update_config_committed();
+        })?;
     }
     let mut config = state.current_config()?;
-    state.begin_filter_update();
-    let _progress_guard = FilterUpdateProgressGuard(&state);
     let staging = FilterUpdateStaging::new(&state.data_dir)?;
     let report = match &scope {
         FilterUpdateScope::ManualAll => filters::update_enabled_filters(
@@ -136,12 +196,16 @@ fn update_filters_blocking_with_scope(
             failures,
         ));
     }
+    state.commit_config(config.clone())?;
+    progress_guard.succeeded = true;
 
     let status = match scope {
         FilterUpdateScope::AutomaticDueAt(_) => state.status_with_log_stats(false, false),
         _ => state.status(true),
     };
     Ok(FilterUpdateResult {
+        task_id,
+        config_committed: manual,
         status,
         updated: report.updated,
         failed: report.failed,

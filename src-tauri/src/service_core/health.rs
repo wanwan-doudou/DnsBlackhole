@@ -21,6 +21,10 @@ pub(crate) struct ProtectionHealth {
     pub system_dns_managed: bool,
     pub system_dns_in_effect: bool,
     pub system_dns_conflict: bool,
+    #[serde(default)]
+    pub system_dns_observed: bool,
+    #[serde(default)]
+    pub system_dns_pending: bool,
     pub last_error: Option<String>,
 }
 impl ProtectionHealth {
@@ -94,6 +98,7 @@ pub(crate) fn protection_health(state: &AppState) -> Result<ProtectionHealth, St
                     s.active_adapters.iter().any(|a| {
                         (a.backed_up && !a.in_effect) || (!a.backed_up && a.uses_local_dns)
                     }),
+                    s.managed && !s.in_effect,
                 )
             });
     #[cfg(target_os = "macos")]
@@ -107,22 +112,44 @@ pub(crate) fn protection_health(state: &AppState) -> Result<ProtectionHealth, St
             "get_macos_system_dns_status",
             None,
         )
-        .map(|s| (s.supported, s.managed, s.in_effect, s.conflict))
+        .map(|s| {
+            (
+                s.supported,
+                s.managed,
+                s.in_effect,
+                s.conflict,
+                s.recovery_pending || (s.managed && !s.in_effect),
+            )
+        })
     };
     #[cfg(all(target_os = "linux", feature = "system-service"))]
-    let system =
-        crate::privileged_bridge::linux_system_dns::system_dns_status(&state.default_data_dir)
-            .map(|s| (s.supported, s.desired, s.effective, s.conflict));
+    let system = crate::privileged_bridge::linux_system_dns::system_dns_status(
+        &state.default_data_dir,
+    )
+    .map(|s| {
+        (
+            s.supported,
+            s.desired,
+            s.effective,
+            s.conflict,
+            s.pending || (s.desired && !s.effective),
+        )
+    });
     #[cfg(all(target_os = "linux", not(feature = "system-service")))]
-    let system: Result<_, String> = Ok((false, false, false, false));
+    let system: Result<_, String> = Ok((false, false, false, false, false));
     match system {
-        Ok((supported, managed, effect, conflict)) => {
+        Ok((supported, managed, effect, conflict, pending)) => {
+            h.system_dns_observed = true;
             h.system_dns_supported = supported;
             h.system_dns_managed = managed;
             h.system_dns_in_effect = effect;
             h.system_dns_conflict = conflict;
+            h.system_dns_pending = pending;
         }
-        Err(error) => h.last_error = Some(error),
+        Err(error) => {
+            h.system_dns_observed = false;
+            h.last_error = Some(error);
+        }
     }
     Ok(h)
 }

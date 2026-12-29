@@ -22,6 +22,7 @@ pub(crate) fn start_dns_blocking(state: Arc<AppState>) -> Result<RuntimeStatus, 
     if let Err(error) = state.start_current() {
         return Err(state.restore_config_after_failure(&previous, was_running, error));
     }
+    state.commit_config(config)?;
     state.invalidate_log_stats_cache();
     Ok(state.status(true))
 }
@@ -36,8 +37,9 @@ pub(crate) fn stop_dns_blocking(state: Arc<AppState>) -> Result<RuntimeStatus, S
 
 fn stop_dns_locked(state: &AppState, config: AppConfig) -> Result<RuntimeStatus, String> {
     state.database.save_config(&config)?;
-    state.replace_config(config)?;
+    state.replace_config(config.clone())?;
     state.stop_current()?;
+    state.commit_config(config)?;
     state.set_error(None);
     state.invalidate_log_stats_cache();
     Ok(state.status(true))
@@ -71,10 +73,11 @@ impl SystemDnsRuntime {
     }
 
     /// 调用方在切换系统文件前已取得运行锁，直至验证或回滚结束才释放。
-    pub(crate) fn apply(self, state: &AppState) -> Result<(), String> {
+    /// 仅切换运行时与工作配置，不提前发布 `committed_config`，由外层事务全部验证落盘后再提交。
+    pub(crate) fn apply_uncommitted(self, state: &AppState) -> Result<AppConfig, String> {
         let config = self.config(state)?;
         state.database.save_config(&config)?;
-        state.replace_config(config)?;
+        state.replace_config(config.clone())?;
         if self.was_running {
             state.start_current()?;
         } else {
@@ -82,7 +85,7 @@ impl SystemDnsRuntime {
         }
         state.set_error(None);
         state.invalidate_log_stats_cache();
-        Ok(())
+        Ok(config)
     }
 
     pub(crate) fn rollback(

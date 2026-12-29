@@ -4,16 +4,22 @@ mod platform;
 #[cfg(test)]
 mod tests;
 use crate::{config::AppConfig, performance, privileged_bridge, tray};
-use std::{io, time::Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+
+/// 冷启动隐藏创建主窗口的最长等待时长：防止前端异常或加载过慢时窗口永远不出现。
+const INITIAL_WINDOW_REVEAL_FALLBACK: Duration = Duration::from_millis(1800);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let application_started = Instant::now();
     #[cfg(target_os = "macos")]
-    // Universal 安装包同时覆盖 Apple Silicon 与 Intel，使用固定目标读取同一份更新清单。
-    let updater = tauri_plugin_updater::Builder::new().target("darwin-universal");
+    // macOS 安装包仅面向 Apple Silicon（arm64），显式指定带架构的目标名以读取 latest-darwin-aarch64.json。
+    let updater = tauri_plugin_updater::Builder::new().target("darwin-aarch64");
     #[cfg(not(target_os = "macos"))]
     let updater = tauri_plugin_updater::Builder::new();
 
@@ -60,6 +66,7 @@ pub fn run() {
             commands::clear_query_logs,
             commands::clear_statistics,
             commands::clear_security_events,
+            commands::prepare_filter_update,
             commands::update_filters,
             commands::get_filter_update_progress,
             commands::cancel_filter_update,
@@ -99,6 +106,11 @@ pub fn run() {
 
             tray::create(app.handle())?;
             health::start(app.handle());
+            let reveal_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(INITIAL_WINDOW_REVEAL_FALLBACK).await;
+                tray::reveal_main_window_once(&reveal_handle);
+            });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
                 #[cfg(all(windows, debug_assertions))]

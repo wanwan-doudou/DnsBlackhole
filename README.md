@@ -65,7 +65,7 @@ DnsBlackhole 共用一套高性能 Rust DNS 内核，集成了加密上游（DoH
 | 平台 | 发布产物 | 运行要求 | 后台服务与系统集成 |
 | --- | --- | --- | --- |
 | **Windows（x64）** | `DnsBlackhole_<版本>_x64_en-US.msi`（推荐）<br />`DnsBlackhole_<版本>_x64-setup.exe`（NSIS） | Windows 10 / 11 x64 | 自动注册独立 Windows 系统服务，开机守护 53 端口；支持按网卡备份与恢复系统 DNS；NSIS 版支持应用内在线更新 |
-| **macOS（Universal）** | `DnsBlackhole_<版本>_universal.dmg` | Apple 芯片（arm64）或 Intel（x64）Mac | 通过 `SMAppService` 注册系统级 LaunchDaemon；支持多网络服务事务化系统 DNS 接管与系统代理自动识别 |
+| **macOS（Apple Silicon）** | `DnsBlackhole_<版本>_aarch64.dmg` | macOS 13 及以上（Apple 芯片 / arm64） | 通过 `SMAppService` 注册系统级 LaunchDaemon；支持多网络服务事务化系统 DNS 接管与系统代理自动识别 |
 
 > **Windows 安装包选择建议**：优先使用 **MSI**（Windows 原生安装器，适合日常安装与企业部署，可避免第三方杀毒软件误报 NSIS 插件）；如需在应用内直接在线更新，可使用 **NSIS**（`*-setup.exe`）。
 
@@ -80,7 +80,7 @@ DnsBlackhole 共用一套高性能 Rust DNS 内核，集成了加密上游（DoH
 
 ### macOS
 
-1. 打开 [最新 Release](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest)，下载 `DnsBlackhole_<版本>_universal.dmg`，将应用拖入 **应用程序** 文件夹。
+1. 打开 [最新 Release](https://github.com/wanwan-doudou/DnsBlackhole/releases/latest)，下载 `DnsBlackhole_<版本>_aarch64.dmg`，将应用拖入 **应用程序** 文件夹。
 2. 首次打开若系统提示无法验证开发者（自签名版本未经 Apple 公证），请前往 **系统设置 → 隐私与安全性** 点击 **仍要打开**，或在终端执行：
    ```bash
    xattr -cr /Applications/DnsBlackhole.app

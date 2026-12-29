@@ -7,6 +7,28 @@
     <title>DnsBlackhole</title>
     <!-- 在首屏绘制前定好主题，避免深色偏好下先闪一下白底 -->
     <script src="/theme-bootstrap.js"></script>
+    <!-- 外链 CSS 到达前即铺好主题画布底色，避免深色模式下冷启动或刷新闪白 -->
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background-color: #f5f7f9;
+        color-scheme: light;
+      }
+      @media (prefers-color-scheme: dark) {
+        html:not([data-theme="light"]),
+        html:not([data-theme="light"]) body {
+          background-color: #0f1419;
+          color-scheme: dark;
+        }
+      }
+      html[data-theme="dark"],
+      html[data-theme="dark"] body {
+        background-color: #0f1419;
+        color-scheme: dark;
+      }
+    </style>
     <script type="module" src="/src/main.tsx"></script>
   </head>
   <body>

@@ -319,6 +319,7 @@ function buildDemoLogs(): QueryLogRecord[] {
 
 const demoState = {
   config: buildDefaultConfig(),
+  lastFilterTaskId: null as string | null,
   running: true,
   pausedUntil: null as number | null,
   windowsManaged: true,
@@ -328,11 +329,20 @@ const demoState = {
   logs: buildDemoLogs(),
 };
 
-function currentStatus(): RuntimeStatus {
+function currentStatus(requestedHours?: number | null): RuntimeStatus {
   const paused = demoState.pausedUntil !== null && demoState.pausedUntil > nowSec();
   if (!paused) {
     demoState.pausedUntil = null;
   }
+  const configured = demoState.config.statistics_retention_hours;
+  const effectiveWindow =
+    requestedHours === undefined || requestedHours === null
+      ? configured
+      : requestedHours === 0
+        ? 0
+        : configured > 0
+          ? Math.min(requestedHours, configured)
+          : requestedHours;
   return {
     running: demoState.running,
     protection_paused: paused,
@@ -369,6 +379,8 @@ function currentStatus(): RuntimeStatus {
       tcp_connection_rejected_total: 0,
       cache_hits: 5338,
       cache_misses: 7940,
+      runtime_cache_hits: 5338,
+      runtime_cache_misses: 7940,
       cache_stale_hits: 92,
       cache_refresh_started: 92,
       cache_refresh_completed: 91,
@@ -457,6 +469,9 @@ function currentStatus(): RuntimeStatus {
       ],
     },
     error: null,
+    stats_source: demoState.config.statistics_enabled ? "persisted" : "runtime",
+    log_stats_window_hours: demoState.config.statistics_enabled ? effectiveWindow : null,
+    log_stats_error: null,
   };
 }
 
@@ -481,12 +496,12 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
     case "web_auth_change_password":
       return respond(undefined);
     case "get_web_version":
-      return respond("0.3.2");
+      return respond("0.3.3");
     case "get_platform_info": {
       const info: PlatformInfo = {
         os: mode === "macos" ? "macos" : mode === "web" ? "linux" : "windows",
         arch: mode === "macos" ? "aarch64" : "x86_64",
-        app_version: "0.3.2",
+        app_version: "0.3.3",
         runtime_kind: mode === "web" ? "web_admin" : "desktop",
         lan_ipv4: ["192.168.1.12"],
         lan_ipv6: ["fd00::12"],
@@ -525,8 +540,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         service_ready: true,
         service_needs_repair: false,
         service_requires_approval: false,
-        service_version: "0.3.2",
-        expected_version: "0.3.2",
+        service_version: "0.3.3",
+        expected_version: "0.3.3",
         dns_running: status.running,
         protection_paused: status.protection_paused,
         protection_paused_until: status.protection_paused_until,
@@ -547,8 +562,11 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
     case "save_config":
       demoState.config = structuredClone(args.config as AppConfig);
       return respond(currentStatus());
-    case "get_status":
-      return respond(currentStatus());
+    case "get_status": {
+      const requested =
+        typeof args.statisticsHours === "number" ? args.statisticsHours : null;
+      return respond(currentStatus(requested));
+    }
     case "start_dns":
       demoState.running = true;
       return respond(currentStatus());
@@ -898,8 +916,14 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
       };
       return respond(analysis);
     }
+    case "prepare_filter_update":
+      return respond(String(args.taskId));
     case "update_filters":
+      demoState.config = structuredClone(args.config as AppConfig);
+      demoState.lastFilterTaskId = typeof args.taskId === "string" ? args.taskId : null;
       return respond({
+        task_id: demoState.lastFilterTaskId,
+        config_committed: true,
         status: currentStatus(),
         updated: demoState.config.filters.filter((f) => f.enabled).length,
         failed: 0,
@@ -907,9 +931,18 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         message: "已更新全部启用的过滤清单",
       });
     case "get_filter_update_progress":
-      return respond({ running: false, total: 3, completed: 3, updated: 3, failed: 0, cancel_requested: false });
     case "cancel_filter_update":
-      return respond({ running: false, total: 0, completed: 0, updated: 0, failed: 0, cancel_requested: false });
+      return respond({
+        running: false, total: 3, completed: 3, updated: 3, failed: 0, cancel_requested: false,
+        last_finished_task_id: demoState.lastFilterTaskId,
+        last_finished_config_committed: demoState.lastFilterTaskId !== null,
+        last_finished_succeeded: demoState.lastFilterTaskId !== null,
+        recent_tasks: demoState.lastFilterTaskId ? [{
+          task_id: demoState.lastFilterTaskId, phase: "finished", config_committed: true,
+          cancel_requested: false, succeeded: true,
+        }] : [],
+        closed_task_id: args.closeTicket && args.taskId !== demoState.lastFilterTaskId ? args.taskId : null,
+      });
     case "get_storage_info": {
       const storage: StorageInfo = {
         current_path: mode === "macos" ? "/Library/Application Support/DnsBlackhole" : "C:\\ProgramData\\DnsBlackhole",
@@ -932,8 +965,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         running: true,
         ready: true,
         ipcReady: true,
-        expectedVersion: "0.3.2",
-        serviceVersion: "0.3.2",
+        expectedVersion: "0.3.3",
+        serviceVersion: "0.3.3",
         needsRepair: false,
         diagnostic: null,
       };
@@ -946,8 +979,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         running: true,
         ready: true,
         ipcReady: true,
-        expectedVersion: "0.3.2",
-        serviceVersion: "0.3.2",
+        expectedVersion: "0.3.3",
+        serviceVersion: "0.3.3",
         needsRepair: false,
         diagnostic: null,
       });
@@ -984,8 +1017,8 @@ export function tryDemoInvoke<T>(command: string, args: Record<string, unknown>)
         state: "enabled",
         enabled: true,
         requiresApproval: false,
-        expectedVersion: "0.3.2",
-        serviceVersion: "0.3.2",
+        expectedVersion: "0.3.3",
+        serviceVersion: "0.3.3",
         needsRepair: false,
         blockedByLaunchd: false,
         approvalReset: false,

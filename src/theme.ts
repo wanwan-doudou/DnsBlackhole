@@ -81,24 +81,54 @@ export function setThemePreference(preference: ThemePreference): void {
   }
 }
 
+let pendingWindowThemeSync: Promise<void> = Promise.resolve();
+
 /**
  * 同步 Tauri 窗口主题，让标题栏、右键菜单和滚动条跟随应用配色。
  * 传 null 表示交还给系统。仅在真实 Tauri 桌面环境中调用，避免浏览器模式刷警告。
  */
 function syncWindowTheme(): void {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    pendingWindowThemeSync = Promise.resolve();
     return;
   }
   const target = current === "system" ? null : current;
   try {
-    void getCurrentWindow()
+    pendingWindowThemeSync = getCurrentWindow()
       .setTheme(target)
+      .then(() => undefined)
       .catch((error: unknown) => {
         console.warn("同步窗口主题失败", error);
       });
   } catch (error) {
     console.warn("同步窗口主题失败", error);
+    pendingWindowThemeSync = Promise.resolve();
   }
+}
+
+/**
+ * 等待最近一次原生窗口主题同步完成（带短超时兜底），
+ * 供首帧 `ui-ready` 握手在首次显示主窗口前调用，避免深色模式标题栏闪白。
+ */
+export function whenWindowThemeSynced(timeoutMs = 150): Promise<void> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    return Promise.resolve();
+  }
+  const syncTask = pendingWindowThemeSync;
+  if (timeoutMs <= 0) {
+    return syncTask;
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    void syncTask.finally(finish);
+  });
 }
 
 /** 跟随系统时，系统配色变化要立刻反映到窗口主题上。 */

@@ -62,9 +62,26 @@ export async function chooseConfigBackup(): Promise<AppConfig | null> {
 export async function exportSanitizedDiagnostics(
   config: AppConfig,
   status: RuntimeStatus | null,
+  sessionOptions?: { signal?: AbortSignal; isSessionValid?: () => boolean },
 ): Promise<boolean> {
+  const isCancelled = () =>
+    Boolean(sessionOptions?.signal?.aborted || (sessionOptions?.isSessionValid && !sessionOptions.isSessionValid()));
+  if (isCancelled()) {
+    return false;
+  }
   if (!isTauriRuntime()) {
-    const report = await exportDiagnosticReport(config, status);
+    let report: unknown;
+    try {
+      report = await exportDiagnosticReport(config, status, sessionOptions?.signal);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return false;
+      }
+      throw error;
+    }
+    if (isCancelled()) {
+      return false;
+    }
     downloadBrowserFile(
       `DnsBlackhole-diagnostic-${dateStamp()}.json`,
       `${JSON.stringify(report, null, 2)}\n`,
@@ -78,7 +95,7 @@ export async function exportSanitizedDiagnostics(
     defaultPath: `DnsBlackhole-diagnostic-${dateStamp()}.json`,
     filters: [{ name: t("JSON 诊断信息"), extensions: ["json"] }],
   });
-  if (!path) {
+  if (!path || isCancelled()) {
     return false;
   }
   await exportDiagnosticFile(path, config, status);

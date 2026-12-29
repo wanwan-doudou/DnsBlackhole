@@ -23,7 +23,7 @@ use crate::{
         clear_statistics_blocking, pause_protection_blocking, query_logs_blocking,
         resume_protection_blocking, run_dns_diagnostic_blocking, save_config_blocking,
         spawn_database_maintenance, spawn_filter_auto_update, spawn_runtime_watchdog,
-        start_dns_blocking, stop_dns_blocking, update_filters_blocking,
+        start_dns_blocking, stop_dns_blocking, update_filters_blocking_with_ticket,
     },
     storage,
 };
@@ -67,11 +67,29 @@ struct ConfigParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct PrepareFilterUpdateParams {
+    task_id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct UpdateFiltersParams {
     config: crate::config::ConfigFields,
     /// 为空表示更新全部启用的清单，兼容旧版调用方。
     #[serde(default)]
     filter_ids: Option<Vec<String>>,
+    /// 客户端生成的任务 ID，用于按任务归属取消与确认最终提交状态。
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    ticket: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CancelFilterUpdateParams {
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    close_ticket: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -336,7 +354,7 @@ pub(crate) fn dispatch_request(
             let params: AnalyzeRulesParams = parse_params(params)?;
             to_value(crate::dns::analyze_rules(&params.rules))?
         }
-        "get_config" => to_value(state.current_config()?)?,
+        "get_config" => to_value(state.committed_config()?)?,
         "get_storage_info" => to_value(storage::storage_info(
             &state.default_data_dir,
             &state.data_dir,
@@ -417,16 +435,34 @@ pub(crate) fn dispatch_request(
         "clear_query_logs" => to_value(clear_query_logs_blocking(state)?)?,
         "clear_statistics" => to_value(clear_statistics_blocking(state)?)?,
         "clear_security_events" => to_value(clear_security_events_blocking(state)?)?,
+        "prepare_filter_update" => {
+            let params: PrepareFilterUpdateParams = parse_params(params)?;
+            to_value(state.prepare_filter_update(params.task_id)?)?
+        }
         "update_filters" => {
             let params: UpdateFiltersParams = parse_params(params)?;
-            to_value(update_filters_blocking(
+            to_value(update_filters_blocking_with_ticket(
                 Arc::clone(state),
                 params.config,
                 params.filter_ids,
+                params.task_id,
+                params.ticket,
             )?)?
         }
         "get_filter_update_progress" => to_value(state.filter_update_progress()?)?,
-        "cancel_filter_update" => to_value(state.request_filter_update_cancel()?)?,
+        "cancel_filter_update" => {
+            let params: CancelFilterUpdateParams = if params.is_null() {
+                CancelFilterUpdateParams::default()
+            } else {
+                parse_params(params)?
+            };
+            if let Some(ticket) = params.close_ticket {
+                let id = params.task_id.as_deref().ok_or("缺少过滤清单更新任务 ID")?;
+                to_value(state.close_filter_update_ticket(id, &ticket)?)?
+            } else {
+                to_value(state.request_filter_update_cancel(params.task_id.as_deref())?)?
+            }
+        }
         "start_dns" => to_value(start_dns_blocking(Arc::clone(state))?)?,
         "pause_protection" => {
             let params: PauseProtectionParams = parse_params(params)?;
@@ -629,6 +665,60 @@ mod protocol_tests {
     use super::*;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::time::Duration;
+
+    #[test]
+    fn filter_update_ticket_cannot_be_replayed_after_close_or_restart() {
+        use crate::config::AppConfig;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let make_state = || {
+            Arc::new(AppState::new(
+                AppConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                Arc::new(Database::open_in_memory().unwrap()),
+                dir.path().into(),
+                dir.path().into(),
+            ))
+        };
+        let state = make_state();
+        let ticket = dispatch_request(&state, "prepare_filter_update", json!({"task_id":"late"}))
+            .unwrap()
+            .0;
+        let update = json!({
+            "task_id":"late", "ticket":ticket, "filter_ids":[],
+            "config":{"enabled":false,"listen_port":5432}
+        });
+        assert!(dispatch_request(&make_state(), "update_filters", update.clone()).is_err());
+        let closed = dispatch_request(
+            &state,
+            "cancel_filter_update",
+            json!({"task_id":"late", "close_ticket":ticket}),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(closed["closed_task_id"], "late");
+        assert!(dispatch_request(&state, "update_filters", update).is_err());
+        assert_ne!(state.committed_config().unwrap().listen_port, 5432);
+        assert!(dispatch_request(&state, "cancel_filter_update", json!({"task_id":" "})).is_err());
+        // 没有凭据的旧调用方和无任务 ID 的命令仍能按原协议调用。
+        let legacy = dispatch_request(
+            &state,
+            "update_filters",
+            json!({"config":{"enabled":false,"listen_port":5432}, "filter_ids":[]}),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(legacy["config_committed"], true);
+        assert!(legacy["task_id"].is_null());
+        let mut old = legacy;
+        old.as_object_mut().unwrap().remove("config_committed");
+        old.as_object_mut().unwrap().remove("task_id");
+        let result: crate::service_core::FilterUpdateResult = serde_json::from_value(old).unwrap();
+        assert!(result.task_id.is_none());
+        assert!(!result.config_committed);
+    }
 
     #[test]
     fn protocol_six_serves_legacy_and_new_requests_on_one_connection() {

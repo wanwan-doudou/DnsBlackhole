@@ -3,12 +3,13 @@ use std::{
     io::{self, Read, Write},
     os::windows::ffi::OsStrExt,
     ptr,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-        LocalFree,
+        CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
@@ -54,34 +55,49 @@ impl WindowsPipeStream {
 
     fn connect_to(path: &str, timeout_ms: u32) -> Result<Self, String> {
         let pipe_name = wide(path);
-        if unsafe { WaitNamedPipeW(pipe_name.as_ptr(), timeout_ms) } == 0 {
-            return Err(format!(
-                "Windows DNS 后台服务尚未就绪：{}",
-                io::Error::last_os_error()
-            ));
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            let handle = unsafe {
+                CreateFileW(
+                    pipe_name.as_ptr(),
+                    PIPE_CLIENT_ACCESS,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                return Ok(Self {
+                    handle,
+                    server_end: false,
+                    timeout_ms: timeout_ms.max(1),
+                });
+            }
+            let error = io::Error::last_os_error();
+            // 仅对并发抢占同一命名管道实例产生的 ERROR_PIPE_BUSY 在剩余超时预算内重试；
+            // 管道不存在或权限错误等立即失败，避免无谓等待。
+            if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+                return Err(format!("无法连接 Windows DNS 后台服务：{error}"));
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX)) as u32;
+            if remaining_ms == 0 {
+                return Err(format!("Windows DNS 后台服务尚未就绪：{error}"));
+            }
+            if unsafe { WaitNamedPipeW(pipe_name.as_ptr(), remaining_ms) } == 0 {
+                let wait_error = io::Error::last_os_error();
+                if wait_error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && Instant::now() < deadline
+                {
+                    continue;
+                }
+                return Err(format!("Windows DNS 后台服务尚未就绪：{wait_error}"));
+            }
         }
-        let handle = unsafe {
-            CreateFileW(
-                pipe_name.as_ptr(),
-                PIPE_CLIENT_ACCESS,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "无法连接 Windows DNS 后台服务：{}",
-                io::Error::last_os_error()
-            ));
-        }
-        Ok(Self {
-            handle,
-            server_end: false,
-            timeout_ms: timeout_ms.max(1),
-        })
     }
 
     pub(crate) fn set_timeout(&mut self, timeout: std::time::Duration) {
@@ -388,6 +404,72 @@ mod tests {
         let mut data = [0; 4];
         client.read_exact(&mut data).unwrap();
         assert_eq!(&data, b"pong");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_clients_retry_pipe_busy_until_server_binds_next_instance() {
+        use std::{
+            sync::{Arc, Barrier, mpsc},
+            thread,
+        };
+        const CLIENTS: usize = 8;
+        let unique = tempfile::tempdir().unwrap();
+        let path = format!(
+            r"\\.\pipe\dnsblackhole-concurrent-{}-{}",
+            std::process::id(),
+            unique.path().file_name().unwrap().to_string_lossy()
+        );
+        let server_path = path.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            // 生产环境由 SYSTEM 持有 GA 权限创建后续管道实例；测试中授予当前用户 OW 的 GA 以支持多实例绑定。
+            let descriptor = SecurityDescriptor::new("D:P(A;;GA;;;OW)").unwrap();
+            let mut listener =
+                Some(WindowsPipeListener::bind_at(&server_path, true, &descriptor).unwrap());
+            ready_tx.send(()).unwrap();
+            let mut workers = Vec::with_capacity(CLIENTS);
+            for index in 0..CLIENTS {
+                let mut stream = listener.take().unwrap().accept().unwrap();
+                // 故意短暂停顿再绑定下一实例，放大多客户端同时抢连时的 ERROR_PIPE_BUSY 窗口。
+                if index + 1 < CLIENTS {
+                    thread::sleep(Duration::from_millis(5));
+                    listener = Some(
+                        WindowsPipeListener::bind_at(&server_path, false, &descriptor).unwrap(),
+                    );
+                }
+                workers.push(thread::spawn(move || {
+                    let mut buf = [0u8; 4];
+                    stream.read_exact(&mut buf).unwrap();
+                    assert_eq!(&buf, b"ping");
+                    stream.write_all(b"pong").unwrap();
+                    stream.flush().unwrap();
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        ready_rx.recv().unwrap();
+        let barrier = Arc::new(Barrier::new(CLIENTS));
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    let mut client = WindowsPipeStream::connect_to(&path, 5000).unwrap();
+                    client.write_all(b"ping").unwrap();
+                    client.flush().unwrap();
+                    let mut reply = [0u8; 4];
+                    client.read_exact(&mut reply).unwrap();
+                    assert_eq!(&reply, b"pong");
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
         server.join().unwrap();
     }
 }

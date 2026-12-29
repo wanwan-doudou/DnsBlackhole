@@ -16,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { applyQueryLogRule, getQueryLogs } from "../api";
+import { getQueryLogs } from "../api";
 import { blocklistSourceLabel } from "../blocklist-source";
 import { CustomSelect } from "../components/CustomSelect";
 import { StatusBadge } from "../components/StatusBadge";
@@ -38,6 +38,19 @@ import type { QueryLogPage, QueryLogQuery, QueryLogRecord } from "../types";
 
 const PAGE_SIZE = 50;
 
+function buildQueryFromPrefill(prefill: Partial<QueryLogQuery>): QueryLogQuery {
+  return {
+    ...DEFAULT_QUERY_LOG_QUERY,
+    filter: prefill.filter ?? "all",
+    search: prefill.search ?? "",
+    domain: prefill.domain ?? null,
+    hours: prefill.hours ?? null,
+    source: prefill.source ?? "all",
+    queryType: prefill.queryType ?? "all",
+    sort: prefill.sort ?? "newest",
+  };
+}
+
 function responseCodeName(code: number): string {
   const map: Record<number, string> = {
     0: "NOERROR",
@@ -55,24 +68,29 @@ export function QueryLogsView() {
   const {
     config,
     windowVisible,
+    configMutationBusy,
+    getSessionGeneration,
+    getSessionSignal,
     queryLogPrefill,
     clearQueryLogPrefill,
     clientNameMap,
-    mergeQueryLogRuleResult,
-    refreshStatusOnly,
+    applyQueryLogRuleAction,
     openDiagnosticsFor,
     pushToast,
   } = useApp();
 
-  const [query, setQuery] = useState<QueryLogQuery>(DEFAULT_QUERY_LOG_QUERY);
-  const [searchInput, setSearchInput] = useState("");
+  // 首次挂载直接以预填条件初始化查询，避免先查一次默认无筛选日志再二次重查。
+  const [query, setQuery] = useState<QueryLogQuery>(() =>
+    queryLogPrefill ? buildQueryFromPrefill(queryLogPrefill) : DEFAULT_QUERY_LOG_QUERY,
+  );
+  const [searchInput, setSearchInput] = useState(() => queryLogPrefill?.search ?? "");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [livePaused, setLivePaused] = useState(false);
 
   const [page, setPage] = useState(1);
   const [cursorStack, setCursorStack] = useState<string[]>([""]);
   const [logPage, setLogPage] = useState<QueryLogPage | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
 
   const [selectedRecord, setSelectedRecord] = useState<QueryLogRecord | null>(null);
@@ -86,6 +104,11 @@ export function QueryLogsView() {
 
   const abortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
+  const querySearchRef = useRef(query.search);
+  querySearchRef.current = query.search;
+  const consumedPrefillNonceRef = useRef<number | null>(
+    queryLogPrefill ? queryLogPrefill.nonce : null,
+  );
 
   const filterNames = useMemo(
     () => new Map((config?.filters ?? []).map((item) => [item.id, item.name])),
@@ -95,16 +118,13 @@ export function QueryLogsView() {
   // 接收来自概览页或客户端页的钻取跳转参数
   useEffect(() => {
     if (!queryLogPrefill) return;
-    const next: QueryLogQuery = {
-      ...DEFAULT_QUERY_LOG_QUERY,
-      filter: queryLogPrefill.filter ?? "all",
-      search: queryLogPrefill.search ?? "",
-      domain: queryLogPrefill.domain ?? null,
-      hours: queryLogPrefill.hours ?? null,
-      source: queryLogPrefill.source ?? "all",
-      queryType: queryLogPrefill.queryType ?? "all",
-      sort: queryLogPrefill.sort ?? "newest",
-    };
+    if (consumedPrefillNonceRef.current === queryLogPrefill.nonce) {
+      clearQueryLogPrefill();
+      return;
+    }
+    consumedPrefillNonceRef.current = queryLogPrefill.nonce;
+    const next = buildQueryFromPrefill(queryLogPrefill);
+    querySearchRef.current = next.search;
     setQuery(next);
     setSearchInput(next.search);
     setPage(1);
@@ -112,9 +132,15 @@ export function QueryLogsView() {
     clearQueryLogPrefill();
   }, [clearQueryLogPrefill, queryLogPrefill]);
 
-  // 搜索输入防抖
+  // 搜索输入防抖：仅在搜索词相对当前查询真实变化时更新 query 与游标，避免首进无谓重查。
   useEffect(() => {
+    if (searchInput === querySearchRef.current) {
+      return;
+    }
     const timer = window.setTimeout(() => {
+      if (searchInput === querySearchRef.current) {
+        return;
+      }
       setQuery((prev) => (prev.search === searchInput ? prev : { ...prev, search: searchInput }));
       setPage(1);
       setCursorStack([""]);
@@ -134,20 +160,18 @@ export function QueryLogsView() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedRecord]);
 
-  const resolveSearchTerm = useCallback(
-    (raw: string): string => {
-      const trimmed = raw.trim();
-      if (!trimmed) return "";
-      const lower = trimmed.toLowerCase();
-      for (const [ip, name] of clientNameMap.entries()) {
-        if (name.toLowerCase() === lower || name.toLowerCase().includes(lower)) {
-          return ip;
-        }
+  // 将实际解析后的搜索词作为原始字符串依赖，配置迟到返回但解析词未变时不重复查询。
+  const resolvedSearch = useMemo(() => {
+    const trimmed = query.search.trim();
+    if (!trimmed) return "";
+    const lower = trimmed.toLowerCase();
+    for (const [ip, name] of clientNameMap.entries()) {
+      if (name.toLowerCase() === lower || name.toLowerCase().includes(lower)) {
+        return ip;
       }
-      return trimmed;
-    },
-    [clientNameMap],
-  );
+    }
+    return trimmed;
+  }, [clientNameMap, query.search]);
 
   const fetchLogs = useCallback(
     async (targetPage: number, targetCursor: string | null, silent = false) => {
@@ -159,12 +183,13 @@ export function QueryLogsView() {
       const controller = new AbortController();
       abortRef.current = controller;
       inFlightRef.current = true;
+      const sessionGen = getSessionGeneration();
       if (!silent) setLoading(true);
       try {
         const result = await getQueryLogs(
           {
             ...query,
-            search: resolveSearchTerm(query.search),
+            search: resolvedSearch,
             page: targetPage,
             pageSize: PAGE_SIZE,
             cursor: query.sort === "slowest" ? null : targetCursor,
@@ -172,26 +197,26 @@ export function QueryLogsView() {
           controller.signal,
           silent,
         );
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && sessionGen === getSessionGeneration()) {
           setLogPage(result);
         }
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") {
           return;
         }
-        if (!silent) {
+        if (!silent && sessionGen === getSessionGeneration()) {
           pushToast(error instanceof Error ? error.message : String(error), "error");
         }
       } finally {
         if (abortRef.current === controller) {
           inFlightRef.current = false;
         }
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && sessionGen === getSessionGeneration()) {
           setLoading(false);
         }
       }
     },
-    [pushToast, query, resolveSearchTerm],
+    [getSessionGeneration, pushToast, query, resolvedSearch],
   );
 
   useEffect(() => {
@@ -226,26 +251,40 @@ export function QueryLogsView() {
   const advancedCount = activeAdvancedQueryFilterCount(query);
 
   const handleRuleAction = async (domain: string, action: "block" | "allow" | "rewrite", target?: string) => {
+    const sessionGen = getSessionGeneration();
     setRuleBusy(true);
     try {
-      const result = await applyQueryLogRule(domain, action, target);
-      mergeQueryLogRuleResult(result.config, action, result.changed);
-      void refreshStatusOnly(false);
+      const result = await applyQueryLogRuleAction(domain, action, target);
+      if (!result || sessionGen !== getSessionGeneration()) return;
       pushToast(result.message, "success");
       setRewriteDialogDomain(null);
       setRewriteTarget("");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     } finally {
-      setRuleBusy(false);
+      if (sessionGen === getSessionGeneration()) {
+        setRuleBusy(false);
+      }
     }
   };
 
   const handleExport = async () => {
+    const sessionGen = getSessionGeneration();
+    const signal = getSessionSignal();
     setExporting(true);
     try {
-      const result = await exportFilteredQueryLogs(query, undefined, filterNames);
-      if (result) {
+      const result = await exportFilteredQueryLogs(
+        { ...query, search: resolvedSearch },
+        undefined,
+        filterNames,
+        {
+          signal,
+          isSessionValid: () => sessionGen === getSessionGeneration(),
+        },
+      );
+      if (result && sessionGen === getSessionGeneration()) {
         pushToast(
           result.truncated
             ? t("已导出前 {p0} 条记录（共 {p1} 条）", { p0: result.exported, p1: result.total })
@@ -254,9 +293,13 @@ export function QueryLogsView() {
         );
       }
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     } finally {
-      setExporting(false);
+      if (sessionGen === getSessionGeneration()) {
+        setExporting(false);
+      }
     }
   };
 
@@ -577,7 +620,11 @@ export function QueryLogsView() {
                 <td colSpan={6}>
                   <div className="empty-state">
                     <strong>{loading ? t("正在读取查询日志…") : t("当前筛选条件下暂无查询记录")}</strong>
-                    <span>{t("尝试放宽筛选条件，或稍后刷新查看最新 DNS 请求。")}</span>
+                    <span>
+                      {loading
+                        ? t("正在从本地数据库读取最近 DNS 解析记录，请稍候。")
+                        : t("尝试放宽筛选条件，或稍后刷新查看最新 DNS 请求。")}
+                    </span>
                   </div>
                 </td>
               </tr>
@@ -686,13 +733,15 @@ export function QueryLogsView() {
       {/* 分页条 */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
         <span style={{ fontSize: 12.5, color: "var(--text-muted)" }} className="tabular-nums">
-          {logPage && logPage.total > 0
-            ? t("第 {p0}-{p1} 条，共 {p2} 条记录", {
-                p0: formatCount(pagination.start),
-                p1: formatCount(pagination.end),
-                p2: formatCount(logPage.total),
-              })
-            : t("0 条记录")}
+          {loading && !logPage
+            ? t("正在加载记录…")
+            : logPage && logPage.total > 0
+              ? t("第 {p0}-{p1} 条，共 {p2} 条记录", {
+                  p0: formatCount(pagination.start),
+                  p1: formatCount(pagination.end),
+                  p2: formatCount(logPage.total),
+                })
+              : t("0 条记录")}
         </span>
         <div className="btn-group">
           <button
@@ -882,7 +931,7 @@ export function QueryLogsView() {
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={ruleBusy}
+                  disabled={ruleBusy || configMutationBusy}
                   onClick={() => void handleRuleAction(selectedRecord.domain, "allow")}
                 >
                   <ShieldCheck size={14} />
@@ -892,7 +941,7 @@ export function QueryLogsView() {
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
-                  disabled={ruleBusy}
+                  disabled={ruleBusy || configMutationBusy}
                   onClick={() => void handleRuleAction(selectedRecord.domain, "block")}
                 >
                   <ShieldBan size={14} />
@@ -903,7 +952,7 @@ export function QueryLogsView() {
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={ruleBusy}
+                disabled={ruleBusy || configMutationBusy}
                 onClick={() => {
                   setRewriteDialogDomain(selectedRecord.domain);
                   setRewriteTarget("");
@@ -980,7 +1029,7 @@ export function QueryLogsView() {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={ruleBusy || !rewriteTarget.trim()}
+                disabled={ruleBusy || configMutationBusy || !rewriteTarget.trim()}
                 onClick={() => void handleRuleAction(rewriteDialogDomain, "rewrite", rewriteTarget.trim())}
               >
                 <Check size={14} />

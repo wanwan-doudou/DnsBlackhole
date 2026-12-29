@@ -994,6 +994,7 @@ mod tests {
                 important_overrode: false,
                 allowlist_rule: None,
                 traffic: TrafficTotals::default(),
+                cache_outcome: crate::database::CacheLookupOutcome::NotChecked,
             },
             anonymize_client_ip: false,
             persist_log: true,

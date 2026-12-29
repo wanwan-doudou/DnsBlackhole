@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Sidebar } from "./components/Sidebar";
@@ -6,22 +6,17 @@ import { StickySaveBar } from "./components/StickySaveBar";
 import { SystemDnsDialog } from "./components/SystemDnsDialog";
 import { ToastStack } from "./components/ToastStack";
 import { UpdateDialog } from "./components/UpdateDialog";
+import { ViewErrorBoundary, ViewLoadingFallback } from "./components/ViewState";
 import { WebAuthGate } from "./components/WebAuthGate";
 import { RELEASES_URL } from "./app-updater";
 import { useApp } from "./store/AppContext";
 import { OverviewView } from "./views/OverviewView";
-
-// 次级视图按需分包，缩短桌面首屏加载时间并控制单包体积
-const QueryLogsView = lazy(() => import("./views/QueryLogsView").then((m) => ({ default: m.QueryLogsView })));
-const ClientsView = lazy(() => import("./views/ClientsView").then((m) => ({ default: m.ClientsView })));
-const FilteringView = lazy(() => import("./views/FilteringView").then((m) => ({ default: m.FilteringView })));
-const DnsEngineView = lazy(() => import("./views/DnsEngineView").then((m) => ({ default: m.DnsEngineView })));
-const DiagnosticsSecurityView = lazy(() =>
-  import("./views/DiagnosticsSecurityView").then((m) => ({ default: m.DiagnosticsSecurityView })),
-);
-const SettingsAboutView = lazy(() =>
-  import("./views/SettingsAboutView").then((m) => ({ default: m.SettingsAboutView })),
-);
+import {
+  getSecondaryViewComponent,
+  isSecondaryView,
+  resetSecondaryViewComponent,
+  scheduleSecondaryViewsPreload,
+} from "./views/viewRegistry";
 
 export function App() {
   const {
@@ -42,9 +37,19 @@ export function App() {
     installAvailableUpdate,
     openReleasesPage,
   } = useApp();
+  const [viewRetryNonce, setViewRetryNonce] = useState(0);
 
   // Web 管理后台未通过认证前不挂载任何受保护工作区、草稿或全局快捷键组件，防止注销/401 后页面残留。
   const webLocked = !isDesktop && (!webAuthState || !webAuthState.authenticated);
+
+  // 首屏挂载完成后在浏览器空闲期预热次级视图分包，避免首次切页闪白。
+  useEffect(() => {
+    if (webLocked) {
+      return;
+    }
+    return scheduleSecondaryViewsPreload();
+  }, [webLocked]);
+
   if (webLocked) {
     return (
       <>
@@ -54,21 +59,32 @@ export function App() {
     );
   }
 
+  const SecondaryView = isSecondaryView(activeView) ? getSecondaryViewComponent(activeView) : null;
+
   return (
     <>
       <div className="app-frame">
         <Sidebar />
         <div className="app-workspace">
           <main className="workspace-scroll">
-            {activeView === "overview" && <OverviewView />}
-            <Suspense fallback={<div className="page-container" aria-busy="true" />}>
-              {activeView === "logs" && <QueryLogsView />}
-              {activeView === "clients" && <ClientsView />}
-              {activeView === "filtering" && <FilteringView />}
-              {activeView === "dns" && <DnsEngineView />}
-              {activeView === "diagnostics" && <DiagnosticsSecurityView />}
-              {activeView === "settings" && <SettingsAboutView />}
-            </Suspense>
+            {/* Suspense 边界在首屏即常驻挂载，使 startTransition 从概览切向未预热模块时保留当前画面不闪空白 */}
+            <ViewErrorBoundary
+              resetKey={`${activeView}-${viewRetryNonce}`}
+              onRetry={() => {
+                if (isSecondaryView(activeView)) {
+                  resetSecondaryViewComponent(activeView);
+                }
+                setViewRetryNonce((prev) => prev + 1);
+              }}
+            >
+              <Suspense fallback={<ViewLoadingFallback />}>
+                {activeView === "overview" ? (
+                  <OverviewView />
+                ) : (
+                  SecondaryView && <SecondaryView key={`${activeView}-${viewRetryNonce}`} />
+                )}
+              </Suspense>
+            </ViewErrorBoundary>
           </main>
           <StickySaveBar />
         </div>

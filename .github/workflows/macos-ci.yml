@@ -20,19 +20,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: 原生测试（${{ matrix.arch }}）
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: Apple Silicon
-            runner: macos-15
-            target: aarch64-apple-darwin
-          - arch: Intel
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
+  # 仅保留 Apple Silicon 单架构后，测试与打包合并为单 job，避免在 macos-26 托管机池排队两次并直接复用本机编译产物。
+  test-and-build:
+    name: Apple Silicon 测试与 DMG 构建
+    runs-on: macos-26
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 
@@ -53,7 +46,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: ${{ matrix.target }}
+          key: aarch64-apple-darwin
 
       - name: 安装前端依赖
         run: pnpm install --frozen-lockfile
@@ -73,7 +66,7 @@ jobs:
       - name: 构建 macOS 后台服务 sidecar
         run: bash scripts/build-macos-service.sh
         env:
-          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+          TAURI_ENV_TARGET_TRIPLE: aarch64-apple-darwin
 
       - name: Rust 单元测试
         run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -86,33 +79,6 @@ jobs:
       # cargo bench --manifest-path src-tauri/Cargo.toml --features bench --bench dns_hot_path
       - name: 性能基准编译检查
         run: cargo bench --manifest-path src-tauri/Cargo.toml --features bench --bench dns_hot_path --no-run
-
-  build:
-    name: 构建 Universal DMG
-    runs-on: macos-15
-    needs: test
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: pnpm/action-setup@v6
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-
-      - name: 安装 Rust 双架构目标
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          key: universal
-
-      - name: 安装前端依赖
-        run: pnpm install --frozen-lockfile
 
       # 导入仓库 Secret 中的自签名证书：macOS 26 的 AMFI 启动约束要求 LaunchDaemon
       # 与容器应用使用同一签名身份，ad-hoc 每次构建身份都不同，daemon 会在 exec 前被拒。
@@ -142,9 +108,9 @@ jobs:
           sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$cert"
           echo "APPLE_SIGNING_IDENTITY=DnsBlackhole Signing" >> "$GITHUB_ENV"
 
-      # beforeBuildCommand 会先执行 pnpm build 和 build-macos-service.sh（universal 分支），
+      # beforeBuildCommand 会先执行 pnpm build 和 build-macos-service.sh（aarch64 分支），
       # 后者用同一身份先签好后台服务，Tauri 再签外层 .app 并生成 DMG
-      - name: Tauri 构建（universal）
+      - name: Tauri 构建（Apple Silicon）
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -156,17 +122,19 @@ jobs:
             echo "未配置 TAURI_SIGNING_PRIVATE_KEY，仅生成 DMG，不生成自动更新产物"
           fi
           pnpm tauri build \
-            --target universal-apple-darwin \
+            --target aarch64-apple-darwin \
             --bundles app,dmg \
             --config "{\"bundle\":{\"createUpdaterArtifacts\":${updater_artifacts}}}"
           echo "MACOS_UPDATER_ARTIFACTS=${updater_artifacts}" >> "$GITHUB_ENV"
 
-      - name: 校验双架构与签名
+      - name: 校验架构与签名
         run: |
-          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/DnsBlackhole.app"
+          app="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/DnsBlackhole.app"
           service="$app/Contents/MacOS/dnsblackhole-service"
           lipo -info "$app/Contents/MacOS/DnsBlackhole"
           lipo -info "$service"
+          test "$(lipo -archs "$app/Contents/MacOS/DnsBlackhole")" = "arm64"
+          test "$(lipo -archs "$service")" = "arm64"
           test -f "$app/Contents/Library/LaunchDaemons/com.dnsblackhole.app.service.plist"
           codesign --verify --deep --strict --verbose=2 "$app"
           echo "--- 应用签名 ---"
@@ -189,7 +157,7 @@ jobs:
           RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          bundle_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
+          bundle_dir="src-tauri/target/aarch64-apple-darwin/release/bundle/macos"
           shopt -s nullglob
           archives=("$bundle_dir"/*.app.tar.gz)
           if [ "${#archives[@]}" -ne 1 ]; then
@@ -202,7 +170,7 @@ jobs:
           export UPDATER_VERSION="$(node -p "require('./package.json').version")"
           export UPDATER_ASSET_NAME="$(basename "$archive")"
           export UPDATER_SIGNATURE_PATH="${archive}.sig"
-          export UPDATER_MANIFEST_PATH="$bundle_dir/latest-darwin-universal.json"
+          export UPDATER_MANIFEST_PATH="$bundle_dir/latest-darwin-aarch64.json"
           node --input-type=module <<'NODE'
           import fs from "node:fs";
 
@@ -222,12 +190,12 @@ jobs:
       - name: 上传 macOS Release artifact
         uses: actions/upload-artifact@v7
         with:
-          name: DnsBlackhole-macos-universal-release
+          name: DnsBlackhole-macos-aarch64-release
           path: |
-            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
-            src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
-            src-tauri/target/universal-apple-darwin/release/bundle/macos/latest-darwin-universal.json
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
+            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/latest-darwin-aarch64.json
           if-no-files-found: error
 
       - name: 创建 Draft Release 并上传 DMG
@@ -237,7 +205,7 @@ jobs:
         run: |
           version="$(node -p "require('./package.json').version")"
           tag="macos-preview-v${version}"
-          dmg="$(ls src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg)"
+          dmg="$(ls src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)"
           notes_file="$(mktemp)"
           cat > "$notes_file" <<'EOF'
           ## macOS 预览版（未经 Apple 公证）

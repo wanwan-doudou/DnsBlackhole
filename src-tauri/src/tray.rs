@@ -148,6 +148,24 @@ impl Navigation {
 /// 前端 `document.hidden`，由 Rust 侧显式维护并通知前端暂停后台轮询。
 struct MainWindowVisibility(AtomicBool);
 
+/// 记录冷启动隐藏创建的主窗口是否已完成首次显示。
+/// 无论由 `ui-ready`、托盘/单实例唤起还是超时兜底触发，首次显示只执行一次，
+/// 避免用户关进托盘后又被页面重载或超时任务意外弹回。
+#[derive(Default)]
+struct InitialRevealState(AtomicBool);
+
+impl InitialRevealState {
+    fn claim(&self) -> bool {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn mark_revealed(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub fn is_main_window_visible(app: &AppHandle) -> bool {
     app.try_state::<MainWindowVisibility>()
         .is_none_or(|state| state.0.load(Ordering::Acquire))
@@ -160,6 +178,19 @@ pub fn set_main_window_visible(app: &AppHandle, visible: bool) {
     if changed {
         let _ = app.emit_to("main", "window-visibility-changed", visible);
     }
+}
+
+pub(crate) fn reveal_main_window_once(app: &AppHandle) -> bool {
+    if app.get_webview_window("main").is_none() {
+        return false;
+    }
+    let should_reveal = app
+        .try_state::<InitialRevealState>()
+        .is_none_or(|state| state.claim());
+    if should_reveal {
+        show_main_window(app);
+    }
+    should_reveal
 }
 
 pub(crate) fn page_loading(app: &AppHandle) {
@@ -207,9 +238,11 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .map(|(id, zh, _)| MenuItemBuilder::with_id(*id, *zh).build(app))
         .collect::<tauri::Result<Vec<_>>>()?;
     app.manage(Mutex::new(Navigation::default()));
-    app.manage(MainWindowVisibility(AtomicBool::new(true)));
+    app.manage(MainWindowVisibility(AtomicBool::new(false)));
+    app.manage(InitialRevealState::default());
     let handle = app.clone();
     app.listen("ui-ready", move |_| {
+        let _ = reveal_main_window_once(&handle);
         let visible = is_main_window_visible(&handle);
         let _ = handle.emit_to("main", "window-visibility-changed", visible);
         let nav = handle.state::<Mutex<Navigation>>();
@@ -369,6 +402,9 @@ fn unix_now() -> u64 {
 
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        if let Some(state) = app.try_state::<InitialRevealState>() {
+            state.mark_revealed();
+        }
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
@@ -395,5 +431,27 @@ mod tests {
         });
         assert_eq!(delivered, ["logs", "settings"]);
         assert!(nav.pending.is_empty());
+    }
+
+    #[test]
+    fn initial_reveal_triggers_once_and_respects_manual_show() {
+        let state = InitialRevealState::default();
+        assert!(state.claim());
+        assert!(!state.claim());
+
+        let manual = InitialRevealState::default();
+        manual.mark_revealed();
+        assert!(!manual.claim());
+    }
+
+    #[test]
+    fn main_window_starts_hidden_in_tauri_conf() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json 应为有效 JSON");
+        let main = conf["app"]["windows"]
+            .as_array()
+            .and_then(|windows| windows.iter().find(|w| w["label"] == "main"))
+            .expect("tauri.conf.json 应包含 main 主窗口");
+        assert_eq!(main["visible"], serde_json::Value::Bool(false));
     }
 }

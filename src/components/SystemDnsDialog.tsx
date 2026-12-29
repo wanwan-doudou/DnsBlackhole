@@ -26,6 +26,9 @@ export function SystemDnsDialog() {
     platform,
     windowsSystemDns,
     macosSystemDns,
+    applyWindowsSystemDnsStatus,
+    applyMacosSystemDnsStatus,
+    getSessionGeneration,
     systemDnsFallbackOpen,
     setSystemDnsFallbackOpen,
     refreshPlatformAndHealth,
@@ -102,28 +105,38 @@ export function SystemDnsDialog() {
       return;
     }
 
+    const sessionGen = getSessionGeneration();
     setSubmitting(true);
     try {
       if (isMac) {
-        if (choice === "original") {
-          await restoreMacosSystemDns();
-        } else {
-          await restoreMacosSystemDnsWithFallback(selection);
-        }
-      } else if (choice === "original") {
-        await restoreWindowsSystemDns();
-      } else if (managed) {
-        await restoreWindowsSystemDnsWithFallback(selection);
+        const next =
+          choice === "original"
+            ? await restoreMacosSystemDns()
+            : await restoreMacosSystemDnsWithFallback(selection);
+        if (sessionGen !== getSessionGeneration()) return;
+        applyMacosSystemDnsStatus(next);
       } else {
-        await replaceUnmanagedWindowsSystemDns(selection);
+        const next =
+          choice === "original"
+            ? await restoreWindowsSystemDns()
+            : managed
+              ? await restoreWindowsSystemDnsWithFallback(selection)
+              : await replaceUnmanagedWindowsSystemDns(selection);
+        if (sessionGen !== getSessionGeneration()) return;
+        applyWindowsSystemDnsStatus(next);
       }
       await refreshPlatformAndHealth();
+      if (sessionGen !== getSessionGeneration()) return;
       setSystemDnsFallbackOpen(false);
       pushToast(t("已恢复系统 DNS 设置"), "success");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     } finally {
-      setSubmitting(false);
+      if (sessionGen === getSessionGeneration()) {
+        setSubmitting(false);
+      }
     }
   };
 

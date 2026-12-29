@@ -19,8 +19,6 @@ import {
   installMacosService,
   installWindowsService,
   openMacosServiceSettings,
-  restoreLinuxSystemDns,
-  takeOverLinuxSystemDns,
   takeOverMacosSystemDns,
   takeOverWindowsSystemDns,
 } from "../api";
@@ -31,7 +29,7 @@ import { SparklineChart } from "../components/SparklineChart";
 import { StatusBadge } from "../components/StatusBadge";
 import { formatBytes, formatCount, formatElapsedMs, formatRate } from "../format";
 import { useI18n } from "../i18n";
-import { useApp } from "../store/AppContext";
+import { resolveEffectiveStatsWindow, useApp } from "../store/AppContext";
 
 function topEntries(record: Record<string, number> | undefined, limit = 8): Array<[string, number]> {
   if (!record) return [];
@@ -46,19 +44,34 @@ export function OverviewView() {
   const {
     isDesktop,
     platform,
+    initialLoading,
     savedConfig,
     status,
+    statusStatsHours,
+    statusStatsMode,
+    statusActualWindowHours,
+    statusStatsLoading,
+    statusStatsError,
     health,
-    windowsService,
+    systemDnsUpdatedBatch,
+    lastValidHealthSystemDns,
+    effectiveService,
     windowsSystemDns,
-    macosService,
     macosSystemDns,
     linuxSystemDns,
+    applyWindowsSystemDnsStatus,
+    applyMacosSystemDnsStatus,
+    takeOverLinuxSystemDnsAction,
+    restoreLinuxSystemDnsAction,
     statisticsHours,
     setStatisticsHours,
+    getSessionGeneration,
+    busyAction,
+    configMutationBusy,
+    runtimeStatusUnknown,
     refreshAll,
     refreshPlatformAndHealth,
-    syncAuthoritativeConfigFields,
+    refreshStatusOnly,
     confirmAction,
     handleStartDns,
     handleResumeProtection,
@@ -73,21 +86,59 @@ export function OverviewView() {
   const [refreshing, setRefreshing] = useState(false);
   const [stepBusy, setStepBusy] = useState<string | null>(null);
 
-  const stats = status?.stats;
-  const effectiveHours = statisticsHours ?? savedConfig?.statistics_retention_hours ?? 720;
-
-  const rangeOptions = useMemo(
-    () => [
-      { value: "configured", label: t("按保留设置") },
-      { value: "24", label: t("最近 24 小时") },
-      { value: "168", label: t("最近 7 天") },
-      { value: "720", label: t("最近 30 天") },
-      { value: "0", label: t("全部历史") },
-    ],
-    [t],
+  // 仅当统计来源模式（持久化聚合 vs 运行期计数）、所选窗口与当前保留期对应的有效聚合窗口全部一致且无聚合错误时展示数值，
+  // 避免迟到配置、关闭再开启统计聚合或缩短保留期后错显旧窗口或假 0。
+  const statisticsEnabled = savedConfig
+    ? savedConfig.statistics_enabled
+    : statusStatsMode !== "runtime";
+  const configuredRetentionHours = savedConfig?.statistics_retention_hours ?? 720;
+  const expectedStatsMode = statisticsEnabled ? "persisted" : "runtime";
+  const expectedEffectiveWindow = resolveEffectiveStatsWindow(
+    statisticsHours,
+    savedConfig?.statistics_retention_hours,
   );
+  const actualWindowMatches =
+    expectedStatsMode === "runtime" ||
+    statusActualWindowHours === null ||
+    expectedEffectiveWindow === null ||
+    statusActualWindowHours === expectedEffectiveWindow;
+  const statsMatchesWindow =
+    status !== null &&
+    statusStatsMode === expectedStatsMode &&
+    (expectedStatsMode === "runtime" || statusStatsHours === statisticsHours) &&
+    actualWindowMatches;
+  const stats = statsMatchesWindow ? status.stats : undefined;
+  const statsFailedForWindow = !statusStatsLoading && statusStatsError !== null;
+  const clampedRetentionHours =
+    statisticsEnabled &&
+    statsMatchesWindow &&
+    statusActualWindowHours !== null &&
+    statisticsHours !== undefined &&
+    statisticsHours > 0 &&
+    statusActualWindowHours > 0 &&
+    statusActualWindowHours < statisticsHours
+      ? statusActualWindowHours
+      : null;
+  const effectiveHours = statusActualWindowHours ?? statisticsHours ?? configuredRetentionHours;
 
   const selectedRangeValue = statisticsHours === undefined ? "configured" : String(statisticsHours);
+
+  const rangeOptions = useMemo(() => {
+    const allOptions = [
+      { value: "configured", label: t("按保留设置"), hours: null as number | null },
+      { value: "24", label: t("最近 24 小时"), hours: 24 },
+      { value: "168", label: t("最近 7 天"), hours: 168 },
+      { value: "720", label: t("最近 30 天"), hours: 720 },
+      { value: "0", label: t("全部历史"), hours: 0 },
+    ];
+    return allOptions
+      .filter((opt) => {
+        if (opt.hours === null || opt.value === selectedRangeValue) return true;
+        if (configuredRetentionHours === 0) return true;
+        return opt.hours > 0 && opt.hours <= configuredRetentionHours;
+      })
+      .map(({ value, label }) => ({ value, label }));
+  }, [configuredRetentionHours, selectedRangeValue, t]);
 
   const filterNames = useMemo(
     () => new Map((savedConfig?.filters ?? []).map((item) => [item.id, item.name])),
@@ -124,8 +175,9 @@ export function OverviewView() {
     return sum / upstreamLatencies.length;
   }, [upstreamLatencies]);
 
-  // 守护闭环四步状态推导（平台未识别前保持中性加载态，不展示错误平台操作）
+  // 守护闭环四步状态推导（消费 AppContext 统一派生的双向有效服务状态，与侧栏及设置页保持完全一致）
   const os = platform?.os ?? null;
+  const serviceKnownUnavailable = isDesktop && effectiveService.known && effectiveService.unavailable;
   const serviceStep = (() => {
     if (!platform) {
       return {
@@ -146,7 +198,7 @@ export function OverviewView() {
       };
     }
     if (os === "windows") {
-      if (!windowsService) {
+      if (!effectiveService.known) {
         return {
           tone: "neutral" as const,
           label: t("读取中"),
@@ -155,7 +207,7 @@ export function OverviewView() {
           onAction: null as (() => Promise<void>) | null,
         };
       }
-      if (!windowsService.installed) {
+      if (!effectiveService.installed) {
         return {
           tone: "warn" as const,
           label: t("未安装"),
@@ -168,11 +220,11 @@ export function OverviewView() {
           },
         };
       }
-      if (windowsService.needsRepair || !windowsService.ready) {
+      if (effectiveService.needsRepair || !effectiveService.ready) {
         return {
           tone: "error" as const,
           label: t("需修复"),
-          detail: windowsService.diagnostic || t("后台服务版本或管道状态异常"),
+          detail: effectiveService.diagnostic || t("后台服务版本或管道状态异常"),
           actionLabel: t("修复服务"),
           onAction: async () => {
             await installWindowsService();
@@ -184,13 +236,15 @@ export function OverviewView() {
       return {
         tone: "ok" as const,
         label: t("运行正常"),
-        detail: t("Windows 系统服务 v{p0} 已就绪", { p0: windowsService.serviceVersion ?? windowsService.expectedVersion }),
+        detail: t("Windows 系统服务 v{p0} 已就绪", {
+          p0: effectiveService.serviceVersion ?? effectiveService.expectedVersion,
+        }),
         actionLabel: null,
         onAction: null,
       };
     }
     if (os === "macos") {
-      if (!macosService) {
+      if (!effectiveService.known) {
         return {
           tone: "neutral" as const,
           label: t("读取中"),
@@ -199,7 +253,7 @@ export function OverviewView() {
           onAction: null as (() => Promise<void>) | null,
         };
       }
-      if (macosService.requiresApproval) {
+      if (effectiveService.requiresApproval) {
         return {
           tone: "warn" as const,
           label: t("等待批准"),
@@ -210,16 +264,16 @@ export function OverviewView() {
           },
         };
       }
-      if (!macosService.enabled || macosService.needsRepair) {
+      if (!effectiveService.ready || effectiveService.needsRepair) {
         return {
           tone: "warn" as const,
-          label: macosService.needsRepair ? t("需修复") : t("未安装"),
-          detail: macosService.blockedByLaunchd
+          label: effectiveService.needsRepair ? t("需修复") : t("未安装"),
+          detail: effectiveService.blockedByLaunchd
             ? t("系统拒绝执行新版后台服务（升级后启动约束失效），修复会重新注册并需要在系统设置中重新授权")
             : t("注册 macOS LaunchDaemon 后可在后台监听 53 端口"),
           actionLabel: t("安装或修复"),
           onAction: async () => {
-            const status = await installMacosService(Boolean(macosService.needsRepair));
+            const status = await installMacosService(Boolean(effectiveService.needsRepair));
             await refreshAll(true);
             if (status.approvalReset || status.requiresApproval) {
               pushToast(t("后台服务已重新注册，请在“登录项与扩展”中重新授权 DnsBlackhole"), "warning");
@@ -233,14 +287,16 @@ export function OverviewView() {
       return {
         tone: "ok" as const,
         label: t("运行正常"),
-        detail: t("macOS LaunchDaemon v{p0} 已就绪", { p0: macosService.serviceVersion ?? macosService.expectedVersion }),
+        detail: t("macOS LaunchDaemon v{p0} 已就绪", {
+          p0: effectiveService.serviceVersion ?? effectiveService.expectedVersion,
+        }),
         actionLabel: null,
         onAction: null,
       };
     }
     return {
-      tone: health?.service_ready === false ? ("error" as const) : ("ok" as const),
-      label: health?.service_ready === false ? t("未连接") : t("运行正常"),
+      tone: effectiveService.unavailable ? ("error" as const) : ("ok" as const),
+      label: effectiveService.unavailable ? t("未连接") : t("运行正常"),
       detail: t("后台守护进程已就绪"),
       actionLabel: null,
       onAction: null,
@@ -248,8 +304,27 @@ export function OverviewView() {
   })();
 
   const dnsRunning = health?.dns_running ?? status?.running ?? false;
+  const runtimeUnavailableStep = runtimeStatusUnknown && !initialLoading && !statusStatsLoading
+    ? {
+        tone: "neutral" as const,
+        label: t("状态未知"),
+        detail: t("未能读取 DNS 运行状态，请稍后刷新重试"),
+        actionLabel: null,
+        onAction: null,
+      }
+    : null;
   const engineStep = (() => {
-    if (!status && !health) {
+    if (serviceKnownUnavailable) {
+      return {
+        tone: "neutral" as const,
+        label: t("等待服务就绪"),
+        detail: t("请先完成后台服务的安装、修复或授权，随后即可启动 DNS 解析"),
+        actionLabel: null as string | null,
+        onAction: null as (() => Promise<void>) | null,
+      };
+    }
+    if (runtimeUnavailableStep) return runtimeUnavailableStep;
+    if (runtimeStatusUnknown) {
       return {
         tone: "neutral" as const,
         label: t("读取中"),
@@ -277,17 +352,15 @@ export function OverviewView() {
   })();
 
   const handleRestoreLinuxSystemDns = async () => {
+    const sessionGen = getSessionGeneration();
     const ok = await confirmAction({
       title: t("恢复系统 DNS"),
       message: t("将还原接管前备份的 /etc/resolv.conf 与 systemd-resolved 配置，并停止 53 端口接管。是否继续？"),
       confirmLabel: t("确认恢复"),
     });
-    if (!ok) return;
-    const result = await restoreLinuxSystemDns();
-    await Promise.all([
-      refreshPlatformAndHealth(false),
-      syncAuthoritativeConfigFields(["enabled", "listen_port"]),
-    ]);
+    if (!ok || sessionGen !== getSessionGeneration()) return;
+    const result = await restoreLinuxSystemDnsAction();
+    if (!result || sessionGen !== getSessionGeneration()) return;
     if (result.pending || result.conflict) {
       pushToast(result.message || t("系统 DNS 恢复存在待确认项，请查看状态说明"), "warning");
     } else {
@@ -296,7 +369,27 @@ export function OverviewView() {
   };
 
   const systemDnsStep = (() => {
-    if (!platform) {
+    const hasOsDnsStatus =
+      os === "windows"
+        ? windowsSystemDns !== null
+        : os === "macos"
+          ? macosSystemDns !== null
+          : linuxSystemDns !== null;
+    if (serviceKnownUnavailable) {
+      return {
+        tone: "neutral" as const,
+        label: t("等待服务就绪"),
+        detail: t("后台服务就绪后即可检测并接管本机系统 DNS"),
+        actionLabel: null as string | null,
+        onAction: null as (() => Promise<void>) | null,
+      };
+    }
+
+    // 仅使用最近一次有效观测到系统 DNS 的健康快照参与新鲜度比较，避免后续探测失败冲掉已确认的待恢复态。
+    const validHealthDns = lastValidHealthSystemDns;
+    const healthSystemDnsValid = validHealthDns !== null;
+
+    if (!platform || (!hasOsDnsStatus && !healthSystemDnsValid && (initialLoading || statusStatsLoading))) {
       return {
         tone: "neutral" as const,
         label: t("读取中"),
@@ -306,31 +399,58 @@ export function OverviewView() {
       };
     }
 
-    const inEffect =
+    if (!hasOsDnsStatus && !healthSystemDnsValid) {
+      return {
+        tone: "neutral" as const,
+        label: t("待连接"),
+        detail: t("暂时无法读取本机系统 DNS 状态，请先确认后台服务已运行"),
+        actionLabel: null as string | null,
+        onAction: null as (() => Promise<void>) | null,
+      };
+    }
+
+    // 当更新一轮的有效健康观测已到达而独立系统 DNS 探测暂未更新时，以更新鲜的健康观测为准。
+    const preferHealth =
+      validHealthDns !== null && (!hasOsDnsStatus || validHealthDns.batch > systemDnsUpdatedBatch);
+
+    const osInEffect =
       os === "windows"
-        ? windowsSystemDns?.inEffect ?? false
+        ? windowsSystemDns?.inEffect
         : os === "macos"
-          ? macosSystemDns?.inEffect ?? false
-          : linuxSystemDns?.effective ?? false;
-    const conflict =
-      os === "macos"
-        ? macosSystemDns?.conflict ?? false
+          ? macosSystemDns?.inEffect
+          : linuxSystemDns?.effective;
+    const inEffect = preferHealth
+      ? validHealthDns.inEffect
+      : (osInEffect ?? (validHealthDns ? validHealthDns.inEffect : false));
+    const windowsConflictFromAdapters = windowsSystemDns
+      ? windowsSystemDns.activeAdapters.some(
+          (adapter) =>
+            (adapter.backedUp && !adapter.inEffect) || (!adapter.backedUp && adapter.usesLocalDns),
+        )
+      : null;
+    const conflict = preferHealth
+      ? validHealthDns.conflict
+      : os === "macos"
+        ? (macosSystemDns?.conflict ?? (validHealthDns ? validHealthDns.conflict : false))
         : os === "linux"
-          ? linuxSystemDns?.conflict ?? false
-          : health?.system_dns_conflict ?? false;
+          ? (linuxSystemDns?.conflict ?? (validHealthDns ? validHealthDns.conflict : false))
+          : (windowsConflictFromAdapters ?? (validHealthDns ? validHealthDns.conflict : false));
     const recoveryPending =
-      os === "macos"
-        ? Boolean(macosSystemDns?.recoveryPending || (macosSystemDns?.managed && !macosSystemDns?.inEffect))
-        : os === "linux"
-          ? Boolean(linuxSystemDns?.pending || (linuxSystemDns?.desired && !linuxSystemDns?.effective))
-          : Boolean(windowsSystemDns?.managed && !windowsSystemDns?.inEffect);
-    const hasTransaction = inEffect || conflict || recoveryPending;
-    const supported =
-      os === "linux"
-        ? (linuxSystemDns?.supported ?? false)
+      preferHealth || !hasOsDnsStatus
+        ? Boolean(validHealthDns?.pending)
         : os === "macos"
-          ? (macosSystemDns?.supported ?? true)
-          : true;
+          ? Boolean(macosSystemDns?.recoveryPending || (macosSystemDns?.managed && !macosSystemDns?.inEffect))
+          : os === "linux"
+            ? Boolean(linuxSystemDns?.pending || (linuxSystemDns?.desired && !linuxSystemDns?.effective))
+            : Boolean(windowsSystemDns?.managed && !windowsSystemDns?.inEffect);
+    const hasTransaction = inEffect || conflict || recoveryPending;
+    const supported = preferHealth
+      ? validHealthDns.supported
+      : os === "linux"
+        ? (linuxSystemDns?.supported ?? (validHealthDns ? validHealthDns.supported : false))
+        : os === "macos"
+          ? (macosSystemDns?.supported ?? (validHealthDns ? validHealthDns.supported : true))
+          : (validHealthDns ? validHealthDns.supported : true);
 
     const openRestoreAction =
       os === "linux"
@@ -342,8 +462,13 @@ export function OverviewView() {
         tone: "warn" as const,
         label: t("检测到外部变更"),
         detail:
-          (os === "macos" ? macosSystemDns?.message : os === "linux" ? linuxSystemDns?.message : "") ||
-          t("系统 DNS 配置已被其它程序改动，建议检查并重新接管或恢复"),
+          (!preferHealth
+            ? os === "macos"
+              ? macosSystemDns?.message
+              : os === "linux"
+                ? linuxSystemDns?.message
+                : ""
+            : "") || t("系统 DNS 配置已被其它程序改动，建议检查并重新接管或恢复"),
         actionLabel: t("处理系统 DNS"),
         onAction: openRestoreAction,
       };
@@ -353,8 +478,13 @@ export function OverviewView() {
         tone: "warn" as const,
         label: t("待恢复接管"),
         detail:
-          (os === "macos" ? macosSystemDns?.message : os === "linux" ? linuxSystemDns?.message : "") ||
-          t("检测到未完成或部分生效的系统 DNS 接管记录，请恢复或重新接管"),
+          (!preferHealth
+            ? os === "macos"
+              ? macosSystemDns?.message
+              : os === "linux"
+                ? linuxSystemDns?.message
+                : ""
+            : "") || t("检测到未完成或部分生效的系统 DNS 接管记录，请恢复或重新接管"),
         actionLabel: t("恢复 DNS"),
         onAction: openRestoreAction,
       };
@@ -371,9 +501,13 @@ export function OverviewView() {
     if (inEffect) {
       const adapterSummary =
         os === "windows"
-          ? windowsSystemDns?.adapters.join("、")
+          ? osInEffect
+            ? windowsSystemDns?.adapters.join("、")
+            : ""
           : os === "macos"
-            ? macosSystemDns?.services.join("、")
+            ? osInEffect
+              ? macosSystemDns?.services.join("、")
+              : ""
             : "127.0.0.1";
       return {
         tone: "ok" as const,
@@ -391,15 +525,22 @@ export function OverviewView() {
       detail: t("一键将本机网卡 DNS 指向 DnsBlackhole（自动备份原设置）"),
       actionLabel: t("一键接管 DNS"),
       onAction: async () => {
+        const sessionGen = getSessionGeneration();
         if (os === "windows") {
-          await takeOverWindowsSystemDns();
+          const next = await takeOverWindowsSystemDns();
+          if (sessionGen !== getSessionGeneration()) return;
+          applyWindowsSystemDnsStatus(next);
+          await refreshPlatformAndHealth(false);
         } else if (os === "macos") {
-          await takeOverMacosSystemDns();
+          const next = await takeOverMacosSystemDns();
+          if (sessionGen !== getSessionGeneration()) return;
+          applyMacosSystemDnsStatus(next);
+          await refreshPlatformAndHealth(false);
         } else {
-          await takeOverLinuxSystemDns();
-          await syncAuthoritativeConfigFields(["enabled", "listen_port"]);
+          const next = await takeOverLinuxSystemDnsAction();
+          if (!next) return;
         }
-        await refreshPlatformAndHealth(false);
+        if (sessionGen !== getSessionGeneration()) return;
         pushToast(t("已成功接管本机系统 DNS"), "success");
       },
     };
@@ -408,6 +549,25 @@ export function OverviewView() {
   const protectionPaused = health?.protection_paused ?? status?.protection_paused ?? false;
   const filtersEnabled = health?.filters_enabled ?? savedConfig?.use_filters ?? true;
   const filterStep = (() => {
+    if (serviceKnownUnavailable) {
+      return {
+        tone: "neutral" as const,
+        label: t("等待服务就绪"),
+        detail: t("后台服务就绪后将自动加载过滤规则保护"),
+        actionLabel: null as string | null,
+        onAction: null as (() => Promise<void>) | null,
+      };
+    }
+    if (runtimeUnavailableStep) return runtimeUnavailableStep;
+    if (runtimeStatusUnknown) {
+      return {
+        tone: "neutral" as const,
+        label: t("读取中"),
+        detail: t("正在读取过滤规则状态…"),
+        actionLabel: null as string | null,
+        onAction: null as (() => Promise<void>) | null,
+      };
+    }
     if (protectionPaused) {
       return {
         tone: "warn" as const,
@@ -520,6 +680,7 @@ export function OverviewView() {
             <CustomSelect
               value={selectedRangeValue}
               options={rangeOptions}
+              disabled={!statisticsEnabled}
               ariaLabel={t("统计范围")}
               onChange={(val) => setStatisticsHours(val === "configured" ? undefined : Number(val))}
             />
@@ -596,7 +757,7 @@ export function OverviewView() {
                   <button
                     type="button"
                     className={`btn btn-sm ${data.tone === "ok" ? "" : "btn-primary"}`}
-                    disabled={stepBusy !== null}
+                    disabled={stepBusy !== null || busyAction || configMutationBusy}
                     onClick={() => void runStepAction(key, data.onAction)}
                   >
                     {stepBusy === key ? t("处理中…") : data.actionLabel}
@@ -608,6 +769,36 @@ export function OverviewView() {
         </div>
       </section>
 
+      {!statisticsEnabled && (
+        <div className="notice-banner info" role="status">
+          <span>{t("持久化统计聚合已关闭，当前仅展示本次运行期内存计数（不按时间范围筛选）。")}</span>
+        </div>
+      )}
+
+      {clampedRetentionHours !== null && (
+        <div className="notice-banner info" role="status">
+          <span>
+            {t("当前统计保留期为 {p0} 小时，已自动按最近 {p0} 小时汇总展示。", {
+              p0: clampedRetentionHours,
+            })}
+          </span>
+        </div>
+      )}
+
+      {statsFailedForWindow && (
+        <div className="notice-banner warning" role="status">
+          <span>{t("读取所选统计范围的数据失败：{p0}", { p0: statusStatsError ?? "" })}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void refreshStatusOnly(true, statisticsHours, false)}
+          >
+            <RefreshCw size={13} />
+            {t("重试")}
+          </button>
+        </div>
+      )}
+
       {/* 四大融合指标 */}
       <section className="grid-4" aria-label={t("核心运行指标")}>
         <article className="kpi-card">
@@ -615,7 +806,9 @@ export function OverviewView() {
             <span>{t("DNS 查询")}</span>
             <Activity size={14} />
           </div>
-          <strong className="kpi-value">{formatCount(queryTotal)}</strong>
+          <strong className="kpi-value">
+            {!statsMatchesWindow ? "—" : formatCount(queryTotal)}
+          </strong>
           <span className="kpi-sub">
             {t("转发 {p0} · 失败 {p1}", {
               p0: formatCount(stats?.forwarded ?? 0),
@@ -629,7 +822,9 @@ export function OverviewView() {
             <span>{t("已拦截查询")}</span>
             <ShieldAlert size={14} />
           </div>
-          <strong className="kpi-value danger">{formatCount(blockedTotal)}</strong>
+          <strong className="kpi-value danger">
+            {!statsMatchesWindow ? "—" : formatCount(blockedTotal)}
+          </strong>
           <span className="kpi-sub">
             {t("拦截率 {p0}", { p0: formatRate(blockedTotal, queryTotal) })}
           </span>
@@ -640,7 +835,9 @@ export function OverviewView() {
             <span>{t("缓存命中率")}</span>
             <Database size={14} />
           </div>
-          <strong className="kpi-value accent">{cacheRate}</strong>
+          <strong className="kpi-value accent">
+            {!statsMatchesWindow ? "—" : cacheRate}
+          </strong>
           <span className="kpi-sub">
             {t("命中 {p0} · 省下 {p1}", {
               p0: formatCount(cacheHits),
@@ -654,7 +851,9 @@ export function OverviewView() {
             <span>{t("DNS 报文流量")}</span>
             <HardDrive size={14} />
           </div>
-          <strong className="kpi-value">{formatBytes(totalBytes)}</strong>
+          <strong className="kpi-value">
+            {!statsMatchesWindow ? "—" : formatBytes(totalBytes)}
+          </strong>
           <span className="kpi-sub">
             {avgUpstreamLatency !== null
               ? t("上游均值 {p0}", { p0: formatElapsedMs(avgUpstreamLatency) })

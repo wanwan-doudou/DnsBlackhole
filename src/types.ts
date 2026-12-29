@@ -207,6 +207,8 @@ export type ProtectionHealth = {
   system_dns_managed: boolean;
   system_dns_in_effect: boolean;
   system_dns_conflict: boolean;
+  system_dns_observed?: boolean;
+  system_dns_pending?: boolean;
   last_error: string | null;
 };
 
@@ -358,6 +360,8 @@ export type DnsStats = {
   tcp_connection_rejected_total?: number;
   cache_hits?: number;
   cache_misses?: number;
+  runtime_cache_hits?: number;
+  runtime_cache_misses?: number;
   cache_stale_hits?: number;
   cache_refresh_started?: number;
   cache_refresh_completed?: number;
@@ -412,6 +416,9 @@ export type RuntimeStatus = {
   summary: RuleSummary;
   stats: DnsStats;
   error: string | null;
+  log_stats_window_hours?: number | null;
+  stats_source?: "persisted" | "runtime" | null;
+  log_stats_error?: string | null;
 };
 
 export type QueryLogResponseAnswer = {
@@ -467,6 +474,9 @@ export type QueryLogPage = {
 };
 
 export type FilterUpdateResult = {
+  task_id?: string | null;
+  // 只有明确的 true 可作为本次配置已提交的凭据。
+  config_committed?: boolean;
   status: RuntimeStatus;
   updated: number;
   failed: number;
@@ -615,13 +625,28 @@ export type RuleAnalysis = {
   diagnostics: RuleLineDiagnostic[];
 };
 
+export type FilterUpdateTask = {
+  task_id: string;
+  phase: "queued" | "running" | "finished";
+  cancel_requested: boolean;
+  config_committed: boolean;
+  succeeded: boolean;
+};
+
 export type FilterUpdateProgress = {
+  recent_tasks?: FilterUpdateTask[];
+  closed_task_id?: string | null;
   running: boolean;
   total: number;
   completed: number;
   updated: number;
   failed: number;
   cancel_requested: boolean;
+  task_id?: string | null;
+  config_committed?: boolean;
+  last_finished_task_id?: string | null;
+  last_finished_config_committed?: boolean;
+  last_finished_succeeded?: boolean;
 };
 
 export type FilterCacheClearResult = {

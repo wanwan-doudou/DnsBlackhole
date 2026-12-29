@@ -19,17 +19,37 @@ type QueryLogExportPageRequest = QueryLogQuery & {
   cursor: string | null;
 };
 
-type QueryLogExportPageLoader = (request: QueryLogExportPageRequest) => Promise<QueryLogPage>;
+type QueryLogExportPageLoader = (
+  request: QueryLogExportPageRequest,
+  signal?: AbortSignal,
+) => Promise<QueryLogPage>;
+
+export type QueryLogExportSessionOptions = {
+  signal?: AbortSignal;
+  isSessionValid?: () => boolean;
+};
 
 export type CollectedQueryLogExport = QueryLogExportResult & {
   records: QueryLogRecord[];
 };
 
+function isExportCancelled(options?: QueryLogExportSessionOptions): boolean {
+  return Boolean(options?.signal?.aborted || (options?.isSessionValid && !options.isSessionValid()));
+}
+
+function createAbortError(): DOMException {
+  return new DOMException("导出任务已随会话变更中止", "AbortError");
+}
+
 export async function exportFilteredQueryLogs(
   query: QueryLogQuery,
   onProgress?: (exported: number, total: number) => void,
   filterNames: ReadonlyMap<string, string> = new Map(),
+  sessionOptions?: QueryLogExportSessionOptions,
 ): Promise<QueryLogExportResult | null> {
+  if (isExportCancelled(sessionOptions)) {
+    return null;
+  }
   let path: string | null = null;
   if (isTauriRuntime()) {
     const { save } = await import("@tauri-apps/plugin-dialog");
@@ -38,12 +58,23 @@ export async function exportFilteredQueryLogs(
       defaultPath: `DnsBlackhole-query-logs-${dateStamp()}.csv`,
       filters: [{ name: t("CSV 表格"), extensions: ["csv"] }],
     });
-    if (!path) {
+    if (!path || isExportCancelled(sessionOptions)) {
       return null;
     }
   }
 
-  const collected = await collectQueryLogExportRecords(query, getQueryLogs, onProgress);
+  let collected: CollectedQueryLogExport;
+  try {
+    collected = await collectQueryLogExportRecords(query, getQueryLogs, onProgress, sessionOptions);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      return null;
+    }
+    throw error;
+  }
+  if (isExportCancelled(sessionOptions)) {
+    return null;
+  }
   const content = serializeQueryLogsCsv(collected.records, filterNames);
   if (path) {
     await exportQueryLogFile(path, content);
@@ -65,12 +96,22 @@ export async function collectQueryLogExportRecords(
   query: QueryLogQuery,
   loadPage: QueryLogExportPageLoader,
   onProgress?: (exported: number, total: number) => void,
+  sessionOptions?: QueryLogExportSessionOptions,
 ): Promise<CollectedQueryLogExport> {
   const records: QueryLogRecord[] = [];
   let total = 0;
   let cursor: string | null = query.sort === "slowest" ? null : "";
   for (let page = 1; records.length < EXPORT_RECORD_LIMIT; page += 1) {
-    const result = await loadPage({ ...query, page, pageSize: EXPORT_PAGE_SIZE, cursor });
+    if (isExportCancelled(sessionOptions)) {
+      throw createAbortError();
+    }
+    const result = await loadPage(
+      { ...query, page, pageSize: EXPORT_PAGE_SIZE, cursor },
+      sessionOptions?.signal,
+    );
+    if (isExportCancelled(sessionOptions)) {
+      throw createAbortError();
+    }
     total = result.total;
     records.push(...result.records.slice(0, EXPORT_RECORD_LIMIT - records.length));
     onProgress?.(records.length, Math.min(total, EXPORT_RECORD_LIMIT));

@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     config::UpstreamMode,
-    database::{QueryLogEntry, QueryPersistenceEntry},
+    database::{CacheLookupOutcome, QueryLogEntry, QueryPersistenceEntry},
 };
 
 use super::{
@@ -122,6 +122,7 @@ struct PendingFollower {
     query_class: u16,
     transport: &'static str,
     processing_started: Instant,
+    cache_outcome: CacheLookupOutcome,
 }
 
 enum PendingQueryRole {
@@ -140,6 +141,8 @@ struct QueryLogMetadata<'a> {
     /// 这次查询打上游消耗的字节。转发按引用累加，落日志时一次性取走，
     /// 失败重试和 fallback 都算在同一条查询头上。
     upstream_traffic: Arc<UpstreamTraffic>,
+    /// 本条查询经过内存缓存查找时的真实结果（未启用缓存或前置拦截时为 NotChecked）。
+    cache_outcome: CacheLookupOutcome,
 }
 
 pub(super) struct ResponseProtectionBlock {
@@ -166,6 +169,7 @@ impl<'a> QueryLogMetadata<'a> {
             processing_started,
             query_bytes,
             upstream_traffic: Arc::new(UpstreamTraffic::default()),
+            cache_outcome: CacheLookupOutcome::NotChecked,
         }
     }
 }
@@ -396,7 +400,7 @@ fn handle_dns_query(context: &DnsWorkerContext, work_item: DnsWorkItem) {
         }
     };
     let question = &parsed_query.question;
-    let log_metadata = QueryLogMetadata::new(
+    let mut log_metadata = QueryLogMetadata::new(
         question,
         response_target,
         processing_started,
@@ -744,94 +748,99 @@ fn handle_dns_query(context: &DnsWorkerContext, work_item: DnsWorkItem) {
     let cache_key =
         QueryCacheKey::from_query(&parsed_query).map(|key| key.with_route(cache_scope.as_deref()));
     if let Some(cache_key) = cache_key.as_ref()
-        && let Some(cache_hit) =
-            lookup_cached_response(&context.dns_cache, cache_key, query, current_second())
+        && context.dns_cache.is_some()
     {
-        if filtering_active
-            && let Some(block) = response_protection_block(
-                &filter,
-                question,
-                &cache_hit.response,
-                routed_upstream.is_some(),
-            )
+        if let Some(cache_hit) =
+            lookup_cached_response(&context.dns_cache, cache_key, query, current_second())
         {
-            if cache_hit.refresh_reason.is_some()
-                && let Some(cache) = context.dns_cache.as_deref()
+            log_metadata.cache_outcome = CacheLookupOutcome::Hit;
+            if filtering_active
+                && let Some(block) = response_protection_block(
+                    &filter,
+                    question,
+                    &cache_hit.response,
+                    routed_upstream.is_some(),
+                )
             {
-                cache.finish_refresh(cache_key);
+                if cache_hit.refresh_reason.is_some()
+                    && let Some(cache) = context.dns_cache.as_deref()
+                {
+                    cache.finish_refresh(cache_key);
+                }
+                deliver_response_protection_block(
+                    context,
+                    &filter,
+                    &log_metadata,
+                    client_addr,
+                    response_target,
+                    query,
+                    question,
+                    &block,
+                    None,
+                    None,
+                );
+                return;
             }
-            deliver_response_protection_block(
-                context,
-                &filter,
-                &log_metadata,
-                client_addr,
-                response_target,
-                query,
-                question,
-                &block,
-                None,
-                None,
-            );
+            if let Err(error) = send_dns_response(response_target, query, &cache_hit.response) {
+                if cache_hit.refresh_reason.is_some()
+                    && let Some(cache) = context.dns_cache.as_deref()
+                {
+                    cache.finish_refresh(cache_key);
+                }
+                let message = format!("返回 DNS 缓存响应失败：{error}");
+                record_error(&context.stats, message.clone());
+                queue_query_log(
+                    context,
+                    &filter,
+                    &log_metadata,
+                    client_addr,
+                    QueryResponseSource::Cache,
+                    false,
+                    false,
+                    true,
+                    None,
+                    None,
+                    Some(message),
+                );
+            } else {
+                queue_query_log_with_response(
+                    context,
+                    &filter,
+                    &log_metadata,
+                    client_addr,
+                    QueryResponseSource::Cache,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(&cache_hit.response),
+                );
+                if let Some(refresh_reason) = cache_hit.refresh_reason {
+                    refresh_cache_async(
+                        work_item.query,
+                        cache_key.clone(),
+                        refresh_reason,
+                        Arc::clone(&context.upstream_servers),
+                        Arc::clone(&context.fallback_upstream_servers),
+                        routed_upstream.clone(),
+                        context.upstream_mode.clone(),
+                        Arc::clone(&context.stats),
+                        context.dns_cache.clone(),
+                        context.dns_cache_config.clone(),
+                        Arc::clone(&context.filter_runtime),
+                        filtering_active,
+                        context
+                            .statistics_enabled
+                            .then(|| context.persistence_sender.clone())
+                            .flatten(),
+                    );
+                }
+            }
             return;
         }
-        if let Err(error) = send_dns_response(response_target, query, &cache_hit.response) {
-            if cache_hit.refresh_reason.is_some()
-                && let Some(cache) = context.dns_cache.as_deref()
-            {
-                cache.finish_refresh(cache_key);
-            }
-            let message = format!("返回 DNS 缓存响应失败：{error}");
-            record_error(&context.stats, message.clone());
-            queue_query_log(
-                context,
-                &filter,
-                &log_metadata,
-                client_addr,
-                QueryResponseSource::Cache,
-                false,
-                false,
-                true,
-                None,
-                None,
-                Some(message),
-            );
-        } else {
-            queue_query_log_with_response(
-                context,
-                &filter,
-                &log_metadata,
-                client_addr,
-                QueryResponseSource::Cache,
-                false,
-                false,
-                false,
-                None,
-                None,
-                None,
-                Some(&cache_hit.response),
-            );
-            if let Some(refresh_reason) = cache_hit.refresh_reason {
-                refresh_cache_async(
-                    work_item.query,
-                    cache_key.clone(),
-                    refresh_reason,
-                    Arc::clone(&context.upstream_servers),
-                    Arc::clone(&context.fallback_upstream_servers),
-                    routed_upstream.clone(),
-                    context.upstream_mode.clone(),
-                    Arc::clone(&context.stats),
-                    context.dns_cache.clone(),
-                    context.dns_cache_config.clone(),
-                    Arc::clone(&context.filter_runtime),
-                    filtering_active,
-                    context
-                        .statistics_enabled
-                        .then(|| context.persistence_sender.clone())
-                        .flatten(),
-                );
-            }
-        }
-        return;
+        log_metadata.cache_outcome = CacheLookupOutcome::Miss;
     }
 
     let pending_query = if let Some(cache_key) = cache_key.as_ref() {
@@ -849,6 +858,7 @@ fn handle_dns_query(context: &DnsWorkerContext, work_item: DnsWorkItem) {
                     query_class: question.qclass,
                     transport: log_metadata.transport,
                     processing_started,
+                    cache_outcome: log_metadata.cache_outcome,
                 };
                 if register_pending_follower(&pending_query, follower) {
                     return;
@@ -1273,6 +1283,7 @@ fn deliver_pending_follower(
         query_bytes: follower.query.len() as u64,
         // 上游那一程由 leader 发起，已经记在 leader 的查询上，这里留空避免重复计。
         upstream_traffic: Arc::new(UpstreamTraffic::default()),
+        cache_outcome: follower.cache_outcome,
     };
     let query = follower.query.as_slice();
     let response_target = &follower.response_target;
@@ -1641,6 +1652,7 @@ fn finish_pending_protection_block(
             processing_started: follower.processing_started,
             query_bytes: follower.query.len() as u64,
             upstream_traffic: Arc::new(UpstreamTraffic::default()),
+            cache_outcome: follower.cache_outcome,
         };
         deliver_response_protection_block(
             context,
@@ -1838,6 +1850,7 @@ fn queue_query_log_with_match(
         important_overrode: rule_match.is_some_and(|matched| matched.important_overrode),
         allowlist_rule: rule_match.and_then(|matched| matched.allowlist_rule.clone()),
         traffic,
+        cache_outcome: metadata.cache_outcome,
     };
 
     let message = QueryPersistenceEntry {
@@ -1905,6 +1918,7 @@ mod pending_query_tests {
             query_class: 1,
             transport: "udp",
             processing_started: Instant::now(),
+            cache_outcome: super::CacheLookupOutcome::Miss,
         }
     }
 

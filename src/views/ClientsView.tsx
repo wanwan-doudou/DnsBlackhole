@@ -1,5 +1,5 @@
 import { Activity, Clock, FileSearch, Plus, RefreshCw, Shield, Users } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getClientInsights } from "../api";
 import {
   CLIENT_POLICY_SERVICE_KEYS,
@@ -19,6 +19,7 @@ import {
 import { CustomSelect } from "../components/CustomSelect";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow } from "../components/Switch";
+import { ConfigUnavailablePanel } from "../components/ViewState";
 import { formatBytes, formatCount, formatRate } from "../format";
 import { useI18n } from "../i18n";
 import { useApp } from "../store/AppContext";
@@ -42,7 +43,9 @@ export function ClientsView() {
   const { t } = useI18n();
   const {
     config,
+    savedConfig,
     statisticsHours,
+    pendingFieldFocus,
     updateConfig,
     openQueryLogsFor,
     openDiagnosticsFor,
@@ -53,7 +56,17 @@ export function ClientsView() {
 
   const [insights, setInsights] = useState<ClientInsightsResponse | null>(null);
   const [insightsError, setInsightsError] = useState<string | null>(null);
-  const [loadingInsights, setLoadingInsights] = useState(false);
+  const [loadingInsights, setLoadingInsights] = useState(true);
+  const insightsSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      insightsSeqRef.current += 1;
+    };
+  }, []);
 
   // 策略编排表单状态
   const [target, setTarget] = useState("");
@@ -70,18 +83,48 @@ export function ClientsView() {
   const [customServices, setCustomServices] = useState<ClientPolicyService[]>([]);
   const [showAdvancedSyntax, setShowAdvancedSyntax] = useState(false);
 
+  // 校验或后端报错定位到客户端策略原始语法框时自动展开折叠区域，确保目标节点可聚焦。
+  useEffect(() => {
+    if (
+      pendingFieldFocus?.fieldId === "client_filtering_rules" ||
+      pendingFieldFocus?.fieldId === "client_policy_groups"
+    ) {
+      setShowAdvancedSyntax(true);
+    }
+  }, [pendingFieldFocus]);
+
+  // 默认统计窗口使用已保存配置口径（与概览一致），且在配置就绪后再发起首次洞察查询。
+  const configReady = config !== null && savedConfig !== null;
+  const insightsHours = !configReady
+    ? null
+    : statisticsHours !== undefined
+      ? statisticsHours
+      : savedConfig.statistics_retention_hours;
+
   const loadInsights = useCallback(async () => {
+    if (insightsHours === null) {
+      return;
+    }
+    const seq = ++insightsSeqRef.current;
     setLoadingInsights(true);
     setInsightsError(null);
     try {
-      const data = await getClientInsights(statisticsHours ?? config?.statistics_retention_hours ?? 720, 200);
+      const data = await getClientInsights(insightsHours, 200);
+      if (!mountedRef.current || seq !== insightsSeqRef.current) {
+        return;
+      }
       setInsights(data);
     } catch (error) {
+      if (!mountedRef.current || seq !== insightsSeqRef.current) {
+        return;
+      }
       setInsightsError(error instanceof Error ? error.message : String(error));
     } finally {
-      setLoadingInsights(false);
+      if (mountedRef.current && seq === insightsSeqRef.current) {
+        setLoadingInsights(false);
+      }
     }
-  }, [config?.statistics_retention_hours, statisticsHours]);
+  }, [insightsHours]);
 
   useEffect(() => {
     void loadInsights();
@@ -110,11 +153,10 @@ export function ClientsView() {
   );
 
   useEffect(() => {
-    if (clientEditPrefill) {
-      loadClientIntoForm(clientEditPrefill.clientIp);
-      clearClientEditPrefill();
-    }
-  }, [clearClientEditPrefill, clientEditPrefill, loadClientIntoForm]);
+    if (!config || !clientEditPrefill) return;
+    loadClientIntoForm(clientEditPrefill.clientIp);
+    clearClientEditPrefill();
+  }, [clearClientEditPrefill, clientEditPrefill, config, loadClientIntoForm]);
 
   const customGroups = useMemo(
     () => parseClientPolicyGroups(config?.client_policy_groups ?? ""),
@@ -144,12 +186,10 @@ export function ClientsView() {
 
   if (!config) {
     return (
-      <div className="workspace-container">
-        <div className="surface-panel">
-          <div className="skeleton-line" style={{ width: "40%" }} />
-          <div className="skeleton-line" style={{ width: "75%" }} />
-        </div>
-      </div>
+      <ConfigUnavailablePanel
+        title={t("客户端与策略")}
+        description={t("统一管理活跃设备识别、单设备过滤与时段计划、家庭安全保护以及网段访问控制。")}
+      />
     );
   }
 
@@ -277,8 +317,12 @@ export function ClientsView() {
                 <tr>
                   <td colSpan={6}>
                     <div className="empty-state">
-                      <strong>{t("暂无活跃客户端数据")}</strong>
-                      <span>{t("当本机或局域网设备通过 DnsBlackhole 解析域名后，设备列表将自动呈现。")}</span>
+                      <strong>{loadingInsights && !insights ? t("正在读取活跃设备洞察…") : t("暂无活跃客户端数据")}</strong>
+                      <span>
+                        {loadingInsights && !insights
+                          ? t("正在聚合局域网设备的解析统计与生效策略，请稍候。")
+                          : t("当本机或局域网设备通过 DnsBlackhole 解析域名后，设备列表将自动呈现。")}
+                      </span>
                     </div>
                   </td>
                 </tr>

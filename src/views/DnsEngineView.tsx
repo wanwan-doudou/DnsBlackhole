@@ -2,6 +2,7 @@ import { Eraser, Plus, Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow } from "../components/Switch";
+import { ConfigUnavailablePanel } from "../components/ViewState";
 import { formatBytes, formatCount, formatRate } from "../format";
 import { useI18n } from "../i18n";
 import { useApp } from "../store/AppContext";
@@ -9,23 +10,21 @@ import type { BlockingMode, UpstreamMode, UpstreamPresetItem } from "../types";
 
 export function DnsEngineView() {
   const { t } = useI18n();
-  const { config, status, presets, updateConfig, handleClearDnsCache, busyAction, pushToast } = useApp();
+  const { config, status, presets, updateConfig, handleClearDnsCache, canControlRuntime, pushToast } = useApp();
   const [showPresets, setShowPresets] = useState(false);
 
   if (!config) {
     return (
-      <div className="workspace-container">
-        <div className="surface-panel">
-          <div className="skeleton-line" style={{ width: "42%" }} />
-          <div className="skeleton-line" style={{ width: "78%" }} />
-        </div>
-      </div>
+      <ConfigUnavailablePanel
+        title={t("DNS 引擎")}
+        description={t("配置加密上游解析器（DoH/DoT/DoQ）、双栈监听地址、域名与客户端分流路由、拦截响应方式及内存缓存。")}
+      />
     );
   }
 
   const stats = status?.stats;
-  const hits = stats?.cache_hits ?? 0;
-  const misses = stats?.cache_misses ?? 0;
+  const hits = stats?.runtime_cache_hits ?? stats?.cache_hits ?? 0;
+  const misses = stats?.runtime_cache_misses ?? stats?.cache_misses ?? 0;
 
   const existingUpstreams = new Set(
     config.upstream_dns
@@ -386,7 +385,7 @@ export function DnsEngineView() {
           <button
             type="button"
             className="btn"
-            disabled={busyAction}
+            disabled={!canControlRuntime}
             onClick={() => void handleClearDnsCache()}
           >
             <Eraser size={14} />

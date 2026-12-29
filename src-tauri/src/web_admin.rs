@@ -259,6 +259,7 @@ fn admin_routes() -> Router<WebState> {
             "/api/v1/admin/security-events",
             delete(clear_security_events),
         )
+        .route("/api/v1/admin/filters/prepare", post(prepare_filter_update))
         .route("/api/v1/admin/filters/update", post(update_filters))
         .route("/api/v1/admin/filters/progress", get(get_filter_progress))
         .route("/api/v1/admin/filters/cancel", post(cancel_filter_update))
@@ -393,12 +394,9 @@ async fn auth_logout(State(state): State<WebState>, headers: HeaderMap) -> ApiRe
     state.request_security.validate(&headers, true)?;
     let cookie = header_text(&headers, COOKIE);
     web_auth::logout(&state.core, cookie.as_deref());
-    let mut response = Json(json!({ "ok": true })).into_response();
-    set_cookie(
-        &mut response,
-        &web_auth::cleared_session_cookie(web_auth::secure_cookie_enabled(&state.core)),
-    );
-    Ok(response)
+    // 仅撤销服务端会话，不下发无条件 Set-Cookie(Max-Age=0)，
+    // 避免并发登录场景下迟到的旧注销响应误删同源新签发的会话 Cookie。
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 async fn auth_change_password(
@@ -544,7 +542,6 @@ read_handler!(get_system_dns, "get_linux_system_dns_status", Value::Null);
 mutation_handler!(clear_query_logs, "clear_query_logs");
 mutation_handler!(clear_statistics, "clear_statistics");
 mutation_handler!(clear_security_events, "clear_security_events");
-mutation_handler!(cancel_filter_update, "cancel_filter_update");
 mutation_handler!(clear_filter_cache, "clear_filter_cache");
 mutation_handler!(start_dns, "start_dns");
 mutation_handler!(stop_dns, "stop_dns");
@@ -637,6 +634,15 @@ async fn export_diagnostic_report(
     .into_response())
 }
 
+async fn prepare_filter_update(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(params): Json<Value>,
+) -> ApiResult<Response> {
+    state.request_security.validate(&headers, true)?;
+    dispatch(&state, "prepare_filter_update", params).await
+}
+
 async fn update_filters(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -644,6 +650,21 @@ async fn update_filters(
 ) -> ApiResult<Response> {
     state.request_security.validate(&headers, true)?;
     dispatch(&state, "update_filters", params).await
+}
+
+async fn cancel_filter_update(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<Response> {
+    state.request_security.validate(&headers, true)?;
+    let params = if body.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str::<Value>(&body)
+            .map_err(|error| ApiError::bad_request(format!("取消清单更新参数格式无效：{error}")))?
+    };
+    dispatch(&state, "cancel_filter_update", params).await
 }
 
 async fn pause_protection(
@@ -822,6 +843,61 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_filter_routes_preserve_task_identity_and_pre_cancel() {
+        let server = test_server();
+        let request = |route: &str, body: Value| {
+            server
+                .client
+                .post(format!("{}/api/v1/admin/filters/{route}", server.origin))
+                .header("origin", &server.origin)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+        };
+        let id = json!({"task_id": "web-test"});
+        assert_eq!(
+            request("prepare", id.clone()).send().unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let cookie = format!("{}={}", web_auth::SESSION_COOKIE, server.token);
+        let post = |route: &str, body: Value| -> Value {
+            let reply = request(route, body)
+                .header("cookie", &cookie)
+                .send()
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            serde_json::from_str(&reply.text().unwrap()).unwrap()
+        };
+        let ticket = post("prepare", id.clone());
+        assert!(ticket.is_string());
+        post("cancel", id);
+        let result = post(
+            "update",
+            json!({
+                "task_id":"web-test", "ticket":ticket, "filter_ids":[],
+                "config":{"enabled":false, "listen_port":5432}
+            }),
+        );
+        assert_eq!(result["task_id"], "web-test");
+        assert_eq!(result["config_committed"], false);
+        assert_eq!(server.core.committed_config().unwrap().listen_port, 5353);
+        let progress = server
+            .client
+            .get(format!("{}/api/v1/admin/filters/progress", server.origin))
+            .header("cookie", &cookie)
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        let progress: Value = serde_json::from_str(&progress).unwrap();
+        let task = &progress["recent_tasks"][0];
+        assert_eq!(task["task_id"], "web-test");
+        assert_eq!(task["phase"], "finished");
+        assert_eq!(task["succeeded"], true);
+        assert_eq!(task["config_committed"], false);
+        assert_eq!(task["cancel_requested"], true);
+    }
+
+    #[test]
     fn authenticated_config_route_rejects_future_schema_and_preserves_legacy_omissions() {
         use crate::config::CURRENT_CONFIG_SCHEMA_VERSION;
         let server = test_server();
@@ -970,6 +1046,84 @@ mod tests {
                 assert_eq!(payload[field], expected, "{route}");
             }
         }
+    }
+
+    #[test]
+    fn logout_revokes_session_without_emitting_unconditional_cookie_clear() {
+        let server = test_server();
+        let first_cookie = format!("{}={}", web_auth::SESSION_COOKIE, server.token);
+
+        // 模拟另一标签页登录签发第二个活跃会话。
+        let login_reply = server
+            .client
+            .post(format!("{}/api/v1/admin/auth/login", server.origin))
+            .header("origin", &server.origin)
+            .header("content-type", "application/json")
+            .body(json!({ "password": "fixture-password" }).to_string())
+            .send()
+            .unwrap();
+        assert_eq!(login_reply.status(), StatusCode::OK);
+        let second_set_cookie = login_reply
+            .headers()
+            .get(SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .expect("登录响应应下发新会话 Cookie")
+            .to_string();
+        let second_cookie = second_set_cookie
+            .split(';')
+            .next()
+            .expect("Cookie 格式应包含键值")
+            .to_string();
+        assert_ne!(first_cookie, second_cookie);
+
+        // 旧标签页随后注销旧会话：服务端必须撤销旧令牌，且不得下发 Set-Cookie 清除新会话。
+        let logout_reply = server
+            .client
+            .post(format!("{}/api/v1/admin/auth/logout", server.origin))
+            .header("origin", &server.origin)
+            .header("cookie", &first_cookie)
+            .send()
+            .unwrap();
+        assert_eq!(logout_reply.status(), StatusCode::OK);
+        assert!(
+            logout_reply.headers().get(SET_COOKIE).is_none(),
+            "注销响应不应下发无条件 Set-Cookie(Max-Age=0) 以免误删并发新会话"
+        );
+
+        // 旧令牌已彻底失效，新会话完全不受影响。
+        assert_eq!(
+            server
+                .client
+                .get(format!("{}/api/v1/admin/status", server.origin))
+                .header("cookie", &first_cookie)
+                .send()
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let first_state: Value = serde_json::from_str(
+            &server
+                .client
+                .get(format!("{}/api/v1/admin/auth/state", server.origin))
+                .header("cookie", &first_cookie)
+                .send()
+                .unwrap()
+                .text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_state["authenticated"], json!(false));
+
+        assert_eq!(
+            server
+                .client
+                .get(format!("{}/api/v1/admin/status", server.origin))
+                .header("cookie", &second_cookie)
+                .send()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
     }
 
     #[test]

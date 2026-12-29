@@ -13,12 +13,13 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import appIconUrl from "../app-icon.png";
 import { formatPauseRemaining } from "../format";
 import { useI18n } from "../i18n";
 import { useApp } from "../store/AppContext";
 import type { ViewName } from "../types";
+import { preloadView } from "../views/viewRegistry";
 
 export function Sidebar() {
   const { t } = useI18n();
@@ -28,27 +29,40 @@ export function Sidebar() {
     setCommandPaletteOpen,
     isDesktop,
     platform,
+    initialLoading,
+    statusStatsLoading,
     savedConfig,
     status,
     health,
-    busyAction,
+    effectiveService,
+    runtimeStatusUnknown,
+    canControlRuntime,
     handleStartDns,
     handleStopDns,
     handlePauseProtection,
     handleResumeProtection,
     logoutWeb,
+    loggingOut,
     hasUpdateBadge,
   } = useApp();
   const [pauseMenuOpen, setPauseMenuOpen] = useState(false);
 
+  const needsSetup = isDesktop && effectiveService.known && effectiveService.unavailable;
+  // 服务并非已知不可用且运行态与健康包均未拿到时，区分“连接中”与“状态未知（双探测失败）”，
+  // 绝不在缺少明确停止信号时误报“DNS 服务已停止”或开放启动按钮。
+  const isConnecting = runtimeStatusUnknown && (initialLoading || statusStatsLoading);
+  const isRuntimeUnavailable = runtimeStatusUnknown && !isConnecting;
+  const actionsDisabled = !canControlRuntime;
+
+  useEffect(() => {
+    if (actionsDisabled) {
+      setPauseMenuOpen(false);
+    }
+  }, [actionsDisabled]);
   const isRunning = health?.dns_running ?? status?.running ?? false;
   const isPaused = health?.protection_paused ?? status?.protection_paused ?? false;
   const pausedUntil = health?.protection_paused_until ?? status?.protection_paused_until ?? null;
   const filtersEnabled = health?.filters_enabled ?? savedConfig?.use_filters ?? true;
-  const needsSetup =
-    isDesktop &&
-    health !== null &&
-    (!health.service_installed || health.service_needs_repair || health.service_requires_approval);
 
   const navItems: Array<{
     id: ViewName;
@@ -75,35 +89,45 @@ export function Sidebar() {
     },
   ];
 
-  const guardDotClass = needsSetup
-    ? "error"
-    : !isRunning
-      ? "stopped"
-      : isPaused || !filtersEnabled
-        ? "paused"
-        : "active";
+  const guardDotClass = isConnecting || isRuntimeUnavailable
+    ? ""
+    : needsSetup
+      ? "error"
+      : !isRunning
+        ? "stopped"
+        : isPaused || !filtersEnabled
+          ? "paused"
+          : "active";
 
-  const guardTitle = needsSetup
-    ? t("后台服务待就绪")
-    : !isRunning
-      ? t("DNS 服务已停止")
-      : isPaused
-        ? t("过滤保护已暂停")
-        : !filtersEnabled
-          ? t("DNS 转发运行中")
-          : t("DNS 保护运行中");
+  const guardTitle = isConnecting
+    ? t("正在连接…")
+    : isRuntimeUnavailable
+      ? t("状态未知")
+      : needsSetup
+        ? t("后台服务待就绪")
+        : !isRunning
+          ? t("DNS 服务已停止")
+          : isPaused
+            ? t("过滤保护已暂停")
+            : !filtersEnabled
+              ? t("DNS 转发运行中")
+              : t("DNS 保护运行中");
 
-  const guardMeta = needsSetup
-    ? t("请在概览或设置中完成安装或批准")
-    : !isRunning
-      ? t("点击下方按钮启动本地 DNS 解析")
-      : isPaused
-        ? formatPauseRemaining(pausedUntil) || t("已临时放行全部域名")
-        : !filtersEnabled
-          ? t("过滤规则已关闭，仅转发解析")
-          : health?.system_dns_in_effect
-            ? t("系统 DNS 已接管 · 实时守护")
-            : health?.listen_addr || status?.listen_addr || t("等待连接");
+  const guardMeta = isConnecting
+    ? t("正在读取后台服务与保护状态…")
+    : isRuntimeUnavailable
+      ? t("未能读取 DNS 运行状态，请稍后刷新重试")
+      : needsSetup
+        ? t("请在概览或设置中完成安装或批准")
+        : !isRunning
+          ? t("点击下方按钮启动本地 DNS 解析")
+          : isPaused
+            ? formatPauseRemaining(pausedUntil) || t("已临时放行全部域名")
+            : !filtersEnabled
+              ? t("过滤规则已关闭，仅转发解析")
+              : health?.system_dns_in_effect
+                ? t("系统 DNS 已接管 · 实时守护")
+                : health?.listen_addr || status?.listen_addr || t("等待连接");
 
   const shortcutHint = platform?.os === "macos" ? "⌘K" : "Ctrl K";
 
@@ -147,6 +171,8 @@ export function Sidebar() {
               className={`sidebar-nav-item${active ? " active" : ""}`}
               aria-current={active ? "page" : undefined}
               title={item.label}
+              onMouseEnter={() => preloadView(item.id)}
+              onFocus={() => preloadView(item.id)}
               onClick={() => navigate(item.id)}
             >
               <Icon size={17} strokeWidth={1.8} style={{ flexShrink: 0 }} />
@@ -176,7 +202,7 @@ export function Sidebar() {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busyAction || needsSetup}
+                disabled={actionsDisabled}
                 onClick={() => void handleStartDns()}
               >
                 <Play size={12} strokeWidth={2} />
@@ -186,7 +212,7 @@ export function Sidebar() {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busyAction}
+                disabled={actionsDisabled}
                 onClick={() => void handleResumeProtection()}
               >
                 <Play size={12} strokeWidth={2} />
@@ -197,7 +223,7 @@ export function Sidebar() {
                 <button
                   type="button"
                   className="btn"
-                  disabled={busyAction}
+                  disabled={actionsDisabled}
                   onClick={() => setPauseMenuOpen((prev) => !prev)}
                 >
                   <Pause size={12} strokeWidth={2} />
@@ -206,7 +232,7 @@ export function Sidebar() {
                 <button
                   type="button"
                   className="btn"
-                  disabled={busyAction}
+                  disabled={actionsDisabled}
                   title={t("停止 DNS 服务")}
                   onClick={() => void handleStopDns()}
                 >
@@ -217,7 +243,7 @@ export function Sidebar() {
             )}
           </div>
 
-          {pauseMenuOpen && isRunning && !isPaused && (
+          {pauseMenuOpen && isRunning && !isPaused && !actionsDisabled && (
             <div
               style={{
                 display: "grid",
@@ -235,6 +261,7 @@ export function Sidebar() {
                   key={opt.sec}
                   type="button"
                   className="btn btn-sm"
+                  disabled={actionsDisabled}
                   style={{ padding: "0 4px", height: 26, fontSize: 11.5 }}
                   onClick={() => {
                     setPauseMenuOpen(false);
@@ -249,7 +276,12 @@ export function Sidebar() {
         </div>
 
         {!isDesktop && (
-          <button type="button" className="btn btn-ghost sidebar-logout-btn" onClick={() => void logoutWeb()}>
+          <button
+            type="button"
+            className="btn btn-ghost sidebar-logout-btn"
+            disabled={loggingOut}
+            onClick={() => void logoutWeb()}
+          >
             <LogOut size={15} strokeWidth={1.8} />
             <span>{t("退出登录")}</span>
           </button>

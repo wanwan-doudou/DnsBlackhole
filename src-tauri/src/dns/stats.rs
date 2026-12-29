@@ -58,6 +58,11 @@ pub struct DnsStats {
     pub cache_hits: u64,
     #[serde(default)]
     pub cache_misses: u64,
+    /// 当前服务进程内存缓存的实时命中/未命中（独立于概览的时间窗口持久化统计）。
+    #[serde(default)]
+    pub runtime_cache_hits: u64,
+    #[serde(default)]
+    pub runtime_cache_misses: u64,
     #[serde(default)]
     pub cache_stale_hits: u64,
     #[serde(default)]
@@ -201,6 +206,15 @@ pub struct RuntimeStatus {
     pub summary: RuleSummary,
     pub stats: DnsStats,
     pub error: Option<String>,
+    /// 本次响应中实际聚合成功的统计窗口（小时）；未请求统计或聚合失败时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_stats_window_hours: Option<u32>,
+    /// 本次响应的统计数据来源："persisted"（持久化日志聚合）或 "runtime"（运行期内存计数）；聚合失败时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_source: Option<String>,
+    /// 持久化查询日志/统计聚合失败时的独立错误信息，供前端避免将内存运行计数误标为所选窗口。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_stats_error: Option<String>,
 }
 
 pub fn empty_status(
@@ -231,6 +245,9 @@ pub fn empty_status(
         summary,
         stats,
         error,
+        log_stats_window_hours: None,
+        stats_source: None,
+        log_stats_error: None,
     }
 }
 
@@ -671,6 +688,8 @@ pub(crate) fn record_response_blocked(
 pub(crate) fn apply_cache_stats(stats: &mut DnsStats, cache: DnsCacheStatsSnapshot) {
     stats.cache_hits = cache.hits;
     stats.cache_misses = cache.misses;
+    stats.runtime_cache_hits = cache.hits;
+    stats.runtime_cache_misses = cache.misses;
     stats.cache_stale_hits = cache.stale_hits;
     stats.cache_refresh_started = cache.refresh_started;
     stats.cache_refresh_completed = cache.refresh_completed;

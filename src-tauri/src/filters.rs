@@ -1023,6 +1023,27 @@ mod tests {
         );
     }
 
+    /// 优先挑选系统临时端口段之外且实测立即返回 ConnectionRefused 的回环端口：
+    /// 既在 Windows / Linux / macOS 上一致触发真实连接拒绝（`endpoint_dead = true`），
+    /// 又避免高核数并发测试下与同进程其他 `TcpListener::bind("127.0.0.1:0")` 发生端口复用冲突。
+    fn find_unreachable_loopback_proxy_addr() -> std::net::SocketAddr {
+        use std::{
+            net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+            time::Duration,
+        };
+        for port in [1u16, 4, 6, 9, 17, 19] {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            if matches!(
+                TcpStream::connect_timeout(&addr, Duration::from_millis(200)),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused
+            ) {
+                return addr;
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    }
+
     #[test]
     fn system_proxy_falls_back_to_direct_when_proxy_is_unreachable() {
         use std::{
@@ -1030,13 +1051,10 @@ mod tests {
             net::TcpListener,
             sync::atomic::{AtomicBool, Ordering},
             thread,
+            time::Duration,
         };
 
-        // 占用再立刻释放端口以得到未监听的回环代理地址。
-        let dead_proxy_addr = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
+        let dead_proxy_addr = find_unreachable_loopback_proxy_addr();
         let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target_addr = target_listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -1059,8 +1077,10 @@ mod tests {
         };
         let downloader = super::FilterDownloader::new_with_fallback_builder(
             &config,
-            reqwest::Client::builder(),
-            reqwest::Client::builder().resolve("fixture.test", target_addr),
+            reqwest::Client::builder().timeout(Duration::from_secs(15)),
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .resolve("fixture.test", target_addr),
         )
         .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1087,12 +1107,9 @@ mod tests {
 
     #[test]
     fn custom_proxy_does_not_bypass_to_direct_when_unreachable() {
-        use std::{net::TcpListener, sync::atomic::AtomicBool};
+        use std::{net::TcpListener, sync::atomic::AtomicBool, time::Duration};
 
-        let dead_proxy_addr = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
+        let dead_proxy_addr = find_unreachable_loopback_proxy_addr();
         let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target_addr = target_listener.local_addr().unwrap();
         target_listener.set_nonblocking(true).unwrap();
@@ -1105,8 +1122,10 @@ mod tests {
         };
         let downloader = super::FilterDownloader::new_with_fallback_builder(
             &config,
-            reqwest::Client::builder(),
-            reqwest::Client::builder().resolve("fixture.test", target_addr),
+            reqwest::Client::builder().timeout(Duration::from_secs(15)),
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .resolve("fixture.test", target_addr),
         )
         .unwrap();
         assert!(downloader.fallback_direct.is_none());

@@ -1,8 +1,6 @@
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
-#[cfg(windows)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -87,17 +85,17 @@ impl ServiceClient {
     {
         let params =
             serde_json::to_value(params).map_err(|e| format!("构造后台服务请求失败：{e}"))?;
-        let lane = match method {
-            "update_filters" | "clear_filter_cache" => &FILTERS,
-            "diagnose_dns" | "run_dns_diagnostic" => &DIAGNOSTICS,
-            "get_protection_health" => &HEALTH,
-            _ => &NORMAL,
-        };
-        let mut slot = lane.lock().map_err(|_| "后台服务连接锁已损坏")?;
         let read_only = method.starts_with("get_")
             || method.starts_with("inspect_")
             || method == "analyze_custom_rules";
-        exchange(&mut slot, method, params, read_only, || {
+        let timeout = Duration::from_secs(
+            if matches!(method, "update_filters" | "clear_filter_cache") {
+                180
+            } else {
+                30
+            },
+        );
+        let connect = || {
             let (stream, hello) = connect_and_hello()?;
             #[cfg(windows)]
             let mut stream = stream;
@@ -107,13 +105,6 @@ impl ServiceClient {
                     EXPECTED_SERVICE_VERSION, hello.service_version
                 ));
             }
-            let timeout = Duration::from_secs(
-                if matches!(method, "update_filters" | "clear_filter_cache") {
-                    180
-                } else {
-                    30
-                },
-            );
             #[cfg(unix)]
             {
                 stream
@@ -124,7 +115,19 @@ impl ServiceClient {
             #[cfg(windows)]
             stream.set_timeout(timeout);
             Ok(stream)
-        })
+        };
+        let dedicated_lane = match method {
+            "update_filters" | "clear_filter_cache" => Some(&FILTERS),
+            "diagnose_dns" | "run_dns_diagnostic" => Some(&DIAGNOSTICS),
+            "get_protection_health" => Some(&HEALTH),
+            _ => None,
+        };
+        if let Some(lane) = dedicated_lane {
+            let mut slot = lane.lock().map_err(|_| "后台服务连接锁已损坏")?;
+            exchange(&mut slot, method, params, read_only, connect)
+        } else {
+            exchange_pooled(&NORMAL_POOL, method, params, read_only, connect)
+        }
     }
 }
 
@@ -133,10 +136,109 @@ struct Connection<S> {
     id: u64,
 }
 type Lane = std::sync::Mutex<Option<Connection<ServiceStream>>>;
-static NORMAL: Lane = Lane::new(None);
+const NORMAL_POOL_MAX_IDLE: usize = 6;
+// 限制常规连接总并发上限，为健康探测、诊断、过滤更新及其他客户端留出服务端连接余量（macOS 上限 64）。
+const NORMAL_POOL_MAX_ACTIVE: usize = 12;
+const NORMAL_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PoolState<S> {
+    idle: Vec<Connection<S>>,
+    active: usize,
+}
+
+/// 常规 RPC 有界并发连接池：仅在借出/归还时短持锁，IO 期间不持锁；
+/// 通过 `max_active` 限制总在途连接数，防止并发积压耗尽服务端连接槽位。
+struct ConnectionPool<S> {
+    state: std::sync::Mutex<PoolState<S>>,
+    available: std::sync::Condvar,
+    max_idle: usize,
+    max_active: usize,
+    acquire_timeout: Duration,
+}
+
+struct PooledPermit<'a, S> {
+    pool: &'a ConnectionPool<S>,
+    slot: Option<Connection<S>>,
+}
+
+impl<S> Drop for PooledPermit<'_, S> {
+    fn drop(&mut self) {
+        let returned = self.slot.take();
+        // 超出空闲上限的连接在锁外 drop，避免持锁期间执行关闭句柄系统调用。
+        let overflow = if let Ok(mut state) = self.pool.state.lock() {
+            state.active = state.active.saturating_sub(1);
+            let overflow = match returned {
+                Some(connection) if state.idle.len() < self.pool.max_idle => {
+                    state.idle.push(connection);
+                    None
+                }
+                other => other,
+            };
+            self.pool.available.notify_one();
+            overflow
+        } else {
+            returned
+        };
+        drop(overflow);
+    }
+}
+
+impl<S> ConnectionPool<S> {
+    const fn new(max_idle: usize, max_active: usize, acquire_timeout: Duration) -> Self {
+        Self {
+            state: std::sync::Mutex::new(PoolState {
+                idle: Vec::new(),
+                active: 0,
+            }),
+            available: std::sync::Condvar::new(),
+            max_idle,
+            max_active,
+            acquire_timeout,
+        }
+    }
+
+    fn checkout(&self) -> Result<PooledPermit<'_, S>, String> {
+        let deadline = Instant::now() + self.acquire_timeout;
+        let mut state = self.state.lock().map_err(|_| "后台服务连接池锁已损坏")?;
+        while state.active >= self.max_active {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("后台服务连接繁忙，等待可用连接超时".into());
+            }
+            let (next_state, wait_result) = self
+                .available
+                .wait_timeout(state, remaining)
+                .map_err(|_| "后台服务连接池锁已损坏")?;
+            state = next_state;
+            if wait_result.timed_out() && state.active >= self.max_active {
+                return Err("后台服务连接繁忙，等待可用连接超时".into());
+            }
+        }
+        state.active += 1;
+        let slot = state.idle.pop();
+        Ok(PooledPermit { pool: self, slot })
+    }
+}
+
+static NORMAL_POOL: ConnectionPool<ServiceStream> = ConnectionPool::new(
+    NORMAL_POOL_MAX_IDLE,
+    NORMAL_POOL_MAX_ACTIVE,
+    NORMAL_POOL_ACQUIRE_TIMEOUT,
+);
 static FILTERS: Lane = Lane::new(None);
 static DIAGNOSTICS: Lane = Lane::new(None);
 static HEALTH: Lane = Lane::new(None);
+
+fn exchange_pooled<S: std::io::Read + std::io::Write, R: DeserializeOwned>(
+    pool: &ConnectionPool<S>,
+    method: &str,
+    params: serde_json::Value,
+    read_only: bool,
+    connect: impl FnMut() -> Result<S, String>,
+) -> Result<R, String> {
+    let mut permit = pool.checkout()?;
+    exchange(&mut permit.slot, method, params, read_only, connect)
+}
 
 impl<S: std::io::Read + std::io::Write> Connection<S> {
     fn send(&mut self, method: &str, params: &serde_json::Value) -> Result<RpcResponse, String> {
@@ -444,5 +546,105 @@ mod pool_tests {
         assert!(r.is_err());
         assert_eq!(n.get(), 2);
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn pooled_calls_run_concurrently_reuse_idle_and_cap_pool_size() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let pool = Arc::new(ConnectionPool::new(2, 3, Duration::from_secs(5)));
+        let barrier = Arc::new(Barrier::new(3));
+        let created = Arc::new(AtomicUsize::new(0));
+
+        // 3 个并发调用如果串行加锁会在 barrier 上死锁；并发建连则能同时通过。
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                let barrier = Arc::clone(&barrier);
+                let created = Arc::clone(&created);
+                std::thread::spawn(move || {
+                    exchange_pooled::<_, u64>(
+                        &pool,
+                        "get_config",
+                        serde_json::Value::Null,
+                        true,
+                        || {
+                            created.fetch_add(1, Ordering::AcqRel);
+                            barrier.wait();
+                            Ok(peer(&[(2, true), (3, true)]))
+                        },
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), 2);
+        }
+        assert_eq!(created.load(Ordering::Acquire), 3);
+        // 超过 max_idle(2) 的第 3 条连接应被丢弃，池内最多保留 2 条空闲连接，且活跃计数归零。
+        {
+            let state = pool.state.lock().unwrap();
+            assert_eq!(state.idle.len(), 2);
+            assert_eq!(state.active, 0);
+        }
+
+        // 再次串行发起读请求应直接复用池内连接（id 递增为 3），不再新建连接。
+        let reused: u64 =
+            exchange_pooled(&pool, "get_status", serde_json::Value::Null, true, || {
+                panic!("应直接复用空闲连接")
+            })
+            .unwrap();
+        assert_eq!(reused, 3);
+        assert_eq!(created.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn pool_enforces_max_active_timeout_and_releases_permits_on_failure() {
+        use std::sync::{Arc, mpsc};
+
+        let pool = Arc::new(ConnectionPool::new(1, 1, Duration::from_millis(80)));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let holder_pool = Arc::clone(&pool);
+        let holder = std::thread::spawn(move || {
+            exchange_pooled::<_, u64>(
+                &holder_pool,
+                "get_config",
+                serde_json::Value::Null,
+                true,
+                || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Err("模拟建连失败".into())
+                },
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        // 唯一并发槽位被占用时，第二个调用应在超时后返回明确错误而非无限新建连接。
+        let blocked: Result<u64, String> =
+            exchange_pooled(&pool, "get_status", serde_json::Value::Null, true, || {
+                panic!("超过 max_active 上限时不应建连")
+            });
+        assert!(blocked.unwrap_err().contains("超时"));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(holder.join().unwrap().unwrap_err(), "模拟建连失败");
+        assert_eq!(pool.state.lock().unwrap().active, 0);
+
+        // 失败调用释放槽位后，后续请求应能立刻成功获得连接。
+        let recovered: u64 =
+            exchange_pooled(&pool, "get_status", serde_json::Value::Null, true, || {
+                Ok(peer(&[(2, true)]))
+            })
+            .unwrap();
+        assert_eq!(recovered, 2);
+        assert_eq!(pool.state.lock().unwrap().active, 0);
     }
 }

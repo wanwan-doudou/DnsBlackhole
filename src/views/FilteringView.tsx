@@ -12,16 +12,11 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  analyzeCustomRules,
-  cancelFilterUpdate,
-  detectSystemProxy,
-  getFilterUpdateProgress,
-  updateFilters,
-} from "../api";
+import { analyzeCustomRules } from "../api";
 import { FilterProxyFields } from "../components/FilterProxyFields";
 import { StatusBadge } from "../components/StatusBadge";
 import { SettingSwitchRow, Switch } from "../components/Switch";
+import { ConfigUnavailablePanel } from "../components/ViewState";
 import { formatCount, formatTime } from "../format";
 import { useI18n } from "../i18n";
 import { appendDnsRewrite, parseDnsRewrites, removeDnsRewriteAt } from "../rewrites-model";
@@ -42,9 +37,18 @@ export function FilteringView() {
     presets,
     detectedSystemProxy,
     filteringTab,
+    pendingFieldFocus,
+    configMutationBusy,
+    manualFilterUpdateActive,
+    filterUpdateTaskId,
+    pendingCancelIds,
+    readFilterUpdateProgress,
+    configSyncRequired,
+    getSessionGeneration,
     navigate,
     updateConfig,
-    refreshAll,
+    runManualFilterUpdateAction,
+    cancelManualFilterUpdateAction,
     syncAuthoritativeConfigFields,
     pushToast,
   } = useApp();
@@ -54,8 +58,18 @@ export function FilteringView() {
   const [newName, setNewName] = useState("");
   const [newUrl, setNewUrl] = useState("");
 
-  const [updatingFilters, setUpdatingFilters] = useState(false);
   const [progress, setProgress] = useState<FilterUpdateProgress | null>(null);
+  const ownedRecord = filterUpdateTaskId
+    ? progress?.recent_tasks?.find((task) => task.task_id === filterUpdateTaskId)
+    : null;
+  const finished = filterUpdateTaskId && (ownedRecord
+    ? ownedRecord.phase === "finished"
+    : progress?.last_finished_task_id === filterUpdateTaskId);
+  const effectiveUpdatingFilters = filterUpdateTaskId ? !finished : progress?.running === true;
+  const cancelTarget = filterUpdateTaskId ?? (progress?.running ? progress.task_id : null);
+  const filterCancelPending = Boolean(cancelTarget && pendingCancelIds.includes(cancelTarget));
+  const matchingProgress = !filterUpdateTaskId || progress?.task_id === filterUpdateTaskId;
+  const cancelRequested = ownedRecord?.cancel_requested ?? (matchingProgress && progress?.cancel_requested);
 
   // 自定义规则编辑器状态
   const [ruleSearch, setRuleSearch] = useState("");
@@ -68,6 +82,13 @@ export function FilteringView() {
   const [rwDomain, setRwDomain] = useState("");
   const [rwTarget, setRwTarget] = useState("");
   const [rwComment, setRwComment] = useState("");
+
+  // 校验或后端报错定位到 DNS 重写文本域时自动切到原始文本视图，避免默认表格下节点未挂载。
+  useEffect(() => {
+    if (pendingFieldFocus?.fieldId === "dns_rewrites") {
+      setRewriteViewMode("raw");
+    }
+  }, [pendingFieldFocus]);
 
   // 实时分析自定义规则
   useEffect(() => {
@@ -86,39 +107,37 @@ export function FilteringView() {
     };
   }, [config?.blacklist, filteringTab]);
 
-  // 进入页面时同步服务端正在运行的更新任务，切换页签返回不丢失进度与取消入口
+  // 请求返回后再安排下一次轮询。页面、取消确认和重同步共用 AppContext 的在途请求。
   useEffect(() => {
     let active = true;
-    void getFilterUpdateProgress(true)
-      .then((p) => {
-        if (!active) return;
-        if (p.running) {
-          setUpdatingFilters(true);
-          setProgress(p);
+    let timer: number | undefined;
+    let watchingRemote = false;
+    const session = getSessionGeneration();
+    const current = () => active && session === getSessionGeneration();
+    const poll = async () => {
+      const snapshot = await readFilterUpdateProgress().catch(() => null);
+      if (!current()) return;
+      if (snapshot) {
+        setProgress(snapshot);
+        if (filterUpdateTaskId) {
+          const record = snapshot.recent_tasks?.find((task) => task.task_id === filterUpdateTaskId);
+          if (record ? record.phase === "finished" : snapshot.last_finished_task_id === filterUpdateTaskId) return;
+          if (!manualFilterUpdateActive && !record && !snapshot.running) return;
+        } else {
+          if (watchingRemote && !snapshot.running) void syncAuthoritativeConfigFields(["filters"]);
+          watchingRemote = snapshot.running;
         }
-      })
-      .catch(() => {});
+      }
+      if (filterUpdateTaskId || watchingRemote) {
+        timer = window.setTimeout(() => void poll(), 600);
+      }
+    };
+    void poll();
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, []);
-
-  // 轮询过滤器更新进度（后台轮询不续期 Web 空闲超时）
-  useEffect(() => {
-    if (!updatingFilters) return;
-    const timer = window.setInterval(() => {
-      void getFilterUpdateProgress(true)
-        .then((p) => {
-          setProgress(p);
-          if (!p.running) {
-            setUpdatingFilters(false);
-            void syncAuthoritativeConfigFields(["filters"]);
-          }
-        })
-        .catch(() => {});
-    }, 600);
-    return () => window.clearInterval(timer);
-  }, [syncAuthoritativeConfigFields, updatingFilters]);
+  }, [filterUpdateTaskId, getSessionGeneration, manualFilterUpdateActive, readFilterUpdateProgress, syncAuthoritativeConfigFields]);
 
   const rewriteEntries = useMemo(
     () => parseDnsRewrites(config?.dns_rewrites ?? ""),
@@ -132,12 +151,10 @@ export function FilteringView() {
 
   if (!config) {
     return (
-      <div className="workspace-container">
-        <div className="surface-panel">
-          <div className="skeleton-line" style={{ width: "35%" }} />
-          <div className="skeleton-line" style={{ width: "80%" }} />
-        </div>
-      </div>
+      <ConfigUnavailablePanel
+        title={t("过滤与重写")}
+        description={t("管理远程黑名单订阅、自定义拦截/放行规则与本地 DNS 重写；保存后自动热更新，无需重启 DNS。")}
+      />
     );
   }
 
@@ -218,37 +235,38 @@ export function FilteringView() {
   };
 
   const handleRunFilterUpdate = async (filterIds?: string[]) => {
-    setUpdatingFilters(true);
-    setProgress({ running: true, total: filterIds?.length ?? config.filters.filter((f) => f.enabled).length, completed: 0, updated: 0, failed: 0, cancel_requested: false });
-    try {
-      let submitConfig = structuredClone(config);
-      // 跟随系统代理时在下载前刷新实时系统代理，关闭代理时自动清空旧值。
-      if (isDesktop && submitConfig.filter_proxy_mode === "system") {
-        try {
-          const proxy = await detectSystemProxy();
-          submitConfig = { ...submitConfig, filter_system_proxy_url: proxy ?? "" };
-        } catch {
-          // 探测失败由后端配置兜底
-        }
+    if (effectiveUpdatingFilters || configMutationBusy || configSyncRequired) {
+      if (configSyncRequired) {
+        pushToast(t("后台配置状态尚未确认，请先重新同步后再保存更改"), "warning");
+      } else if (configMutationBusy) {
+        pushToast(t("正在提交其他配置更改，请稍候重试"), "info");
       }
-      // 后端 update_filters 本身已原子校验并持久化提交配置，避免前后两次覆盖写竞争。
-      const result = await updateFilters(submitConfig, filterIds);
-      await refreshAll(true);
-      pushToast(result.message, result.failed > 0 ? "warning" : "success");
+      return;
+    }
+    const sessionGen = getSessionGeneration();
+    setProgress(null);
+    try {
+      const result = await runManualFilterUpdateAction(filterIds);
+      if (!result || sessionGen !== getSessionGeneration()) return;
+      pushToast(result.message, result.failed > 0 ? "warning" : result.config_committed ? "success" : "info");
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     } finally {
-      setUpdatingFilters(false);
-      setProgress(null);
+      if (sessionGen === getSessionGeneration()) setProgress(null);
     }
   };
 
   const handleCancelFilterUpdate = async () => {
+    if (!cancelTarget || filterCancelPending) return;
+    const sessionGen = getSessionGeneration();
     try {
-      const next = await cancelFilterUpdate();
-      setProgress(next);
+      await cancelManualFilterUpdateAction(cancelTarget);
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      if (sessionGen === getSessionGeneration()) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
     }
   };
 
@@ -347,10 +365,12 @@ export function FilteringView() {
                 <Plus size={14} />
                 {t("添加自定义清单")}
               </button>
-              {updatingFilters ? (
+              {effectiveUpdatingFilters ? (
                 <button
                   type="button"
+                  key={`cancel-${cancelTarget ?? "anonymous"}`}
                   className="btn btn-danger"
+                  disabled={!cancelTarget?.trim() || filterCancelPending || cancelRequested}
                   onClick={() => void handleCancelFilterUpdate()}
                 >
                   {t("取消更新")}
@@ -358,7 +378,9 @@ export function FilteringView() {
               ) : (
                 <button
                   type="button"
+                  key="start-update"
                   className="btn btn-primary"
+                  disabled={configMutationBusy || configSyncRequired}
                   onClick={() => void handleRunFilterUpdate()}
                 >
                   <RefreshCw size={14} />
@@ -368,7 +390,7 @@ export function FilteringView() {
             </div>
           </div>
 
-          {updatingFilters && progress && (
+          {effectiveUpdatingFilters && matchingProgress && progress?.running && (
             <div className="notice-banner info">
               <span>
                 {t("正在更新过滤清单：{p0}/{p1}（成功 {p2}，失败 {p3}）", {
@@ -549,7 +571,7 @@ export function FilteringView() {
                             type="button"
                             className="btn btn-ghost btn-icon"
                             title={t("更新此清单")}
-                            disabled={updatingFilters || !item.enabled}
+                            disabled={effectiveUpdatingFilters || configMutationBusy || configSyncRequired || !item.enabled}
                             onClick={() => void handleRunFilterUpdate([item.id])}
                           >
                             <RefreshCw size={14} />

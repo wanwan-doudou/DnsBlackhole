@@ -117,6 +117,15 @@ pub(super) fn save_config_locked(
     submission: impl config::SubmittedConfig,
     guard: &ConfigUpdateGuard<'_>,
 ) -> Result<RuntimeStatus, String> {
+    save_config_locked_with_commit(state, submission, guard, || {})
+}
+
+pub(super) fn save_config_locked_with_commit(
+    state: &Arc<AppState>,
+    submission: impl config::SubmittedConfig,
+    guard: &ConfigUpdateGuard<'_>,
+    on_commit: impl FnOnce(),
+) -> Result<RuntimeStatus, String> {
     let previous = state.current_config()?;
     let config = submission.prepare(&previous)?;
     config.validate()?;
@@ -157,6 +166,9 @@ pub(super) fn save_config_locked(
     if let Err(error) = applied {
         return Err(state.restore_config_after_failure(&previous, was_running, error));
     }
+    state.commit_config(config.clone())?;
+    // 后续会话清理即使报错，也不能抹掉配置已经提交的事实。
+    on_commit();
 
     // 开启 Secure 后，旧 Cookie 仍然没有 Secure 属性，继续保留旧会话会让这个开关
     // 名不副实。清掉现有会话，下一次登录会按新配置签发 Cookie。

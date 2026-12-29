@@ -409,11 +409,23 @@ pub(crate) fn change_password(
     Ok(())
 }
 
-/// 登出：删掉服务端会话。Cookie 由调用方清除。
-pub(crate) fn logout(state: &AppState, cookie_header: Option<&str>) {
-    if let Some(token) = cookie_header.and_then(session_token_from_cookies) {
-        remove_session(state, &token_key(&token));
-    }
+/// 登出：仅在服务端撤销请求携带的会话令牌，返回是否撤销了有效会话。
+/// 服务端不向客户端下发无条件 `Set-Cookie: Max-Age=0`，将服务端会话撤销与客户端同名 Cookie 清理解耦，
+/// 彻底避免并发登录/跨标签页迟到注销响应覆盖新会话 Cookie；被撤销的旧令牌在服务端已永久失效。
+pub(crate) fn logout(state: &AppState, cookie_header: Option<&str>) -> bool {
+    let Some(token) = cookie_header.and_then(session_token_from_cookies) else {
+        return false;
+    };
+    let idle = idle_timeout(state);
+    let Ok(mut sessions) = state.web_auth.sessions.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    prune_sessions(&mut sessions, idle, now);
+    let key = token_key(&token);
+    let before = sessions.len();
+    sessions.retain(|session| !constant_time_eq(&session.key, &key));
+    sessions.len() < before
 }
 
 pub(crate) fn invalidate_sessions(state: &AppState) -> Result<(), AuthFailure> {
@@ -722,12 +734,6 @@ fn validate_session(state: &AppState, key: &[u8; 32], touch_idle: bool) -> bool 
     }
 }
 
-fn remove_session(state: &AppState, key: &[u8; 32]) {
-    if let Ok(mut sessions) = state.web_auth.sessions.lock() {
-        sessions.retain(|session| !constant_time_eq(&session.key, key));
-    }
-}
-
 /// `keep` 为 `None` 时清空全部会话。
 fn retain_only_session(state: &AppState, keep: Option<&[u8; 32]>) -> Result<(), AuthFailure> {
     let mut sessions = state
@@ -780,6 +786,7 @@ pub(crate) fn session_cookie(token: &str, secure: bool) -> String {
     cookie
 }
 
+#[cfg(test)]
 pub(crate) fn cleared_session_cookie(secure: bool) -> String {
     let mut cookie = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     if secure {
@@ -1290,6 +1297,47 @@ mod tests {
         assert_eq!(
             authorize(&state, Some(&cookie), true),
             AuthOutcome::Rejected(AuthFailure::Unauthenticated)
+        );
+    }
+
+    #[test]
+    fn logout_revokes_only_matching_session_and_keeps_concurrent_session_valid() {
+        let state = test_state();
+        let first_token =
+            setup_password(&state, client(), "correct-horse").expect("应能初始化密码");
+        let second_token =
+            login(&state, client(), "correct-horse").expect("应能并发签发第二个会话");
+        let first_cookie = format!("{SESSION_COOKIE}={first_token}");
+        let second_cookie = format!("{SESSION_COOKIE}={second_token}");
+        let stale_cookie = format!("{SESSION_COOKIE}=expired-or-revoked-token");
+
+        // 无效令牌不会撤销任何活跃会话。
+        assert!(!logout(&state, Some(&stale_cookie)));
+        assert_eq!(
+            authorize(&state, Some(&first_cookie), true),
+            AuthOutcome::Authorized
+        );
+        assert_eq!(
+            authorize(&state, Some(&second_cookie), true),
+            AuthOutcome::Authorized
+        );
+
+        // 撤销第一个会话只使第一个令牌失效，绝不影响并发签发的第二个会话。
+        assert!(logout(&state, Some(&first_cookie)));
+        assert_eq!(
+            authorize(&state, Some(&first_cookie), true),
+            AuthOutcome::Rejected(AuthFailure::Unauthenticated)
+        );
+        assert_eq!(
+            authorize(&state, Some(&second_cookie), true),
+            AuthOutcome::Authorized
+        );
+
+        // 重复注销已撤销令牌安全返回 false，第二个会话依然有效。
+        assert!(!logout(&state, Some(&first_cookie)));
+        assert_eq!(
+            authorize(&state, Some(&second_cookie), true),
+            AuthOutcome::Authorized
         );
     }
 

@@ -69,13 +69,25 @@ pub(super) async fn clear_filter_cache() -> Result<FilterCacheClearResult, Strin
 }
 
 #[tauri::command]
+pub(super) async fn prepare_filter_update(task_id: String) -> Result<String, String> {
+    rpc("prepare_filter_update", json!({ "task_id": task_id })).await
+}
+
+#[tauri::command]
 pub(super) async fn get_filter_update_progress() -> Result<FilterUpdateProgressState, String> {
     rpc("get_filter_update_progress", json!({})).await
 }
 
 #[tauri::command]
-pub(super) async fn cancel_filter_update() -> Result<FilterUpdateProgressState, String> {
-    rpc("cancel_filter_update", json!({})).await
+pub(super) async fn cancel_filter_update(
+    task_id: Option<String>,
+    close_ticket: Option<String>,
+) -> Result<FilterUpdateProgressState, String> {
+    rpc(
+        "cancel_filter_update",
+        json!({ "task_id": task_id, "close_ticket": close_ticket }),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -382,6 +394,32 @@ pub(super) async fn restore_macos_system_dns_with_fallback(
     result
 }
 
+fn apply_autostart_from_config(
+    handle: &tauri::AppHandle,
+    config: &config::ConfigFields,
+) -> Result<Option<bool>, String> {
+    if let Some(v) = config.get("launch_at_startup") {
+        let previous = platform::read_autostart_config(handle)?;
+        platform::apply_autostart_config(handle, v.as_bool().ok_or("开机自启设置必须是布尔值")?)?;
+        Ok(previous)
+    } else {
+        Ok(None)
+    }
+}
+
+fn rollback_autostart_if_needed(
+    handle: &tauri::AppHandle,
+    previous: Option<bool>,
+    error: String,
+) -> String {
+    if let Some(old) = previous
+        && let Err(rollback) = platform::apply_autostart_config(handle, old)
+    {
+        return format!("{error}；恢复开机自启设置失败：{rollback}");
+    }
+    error
+}
+
 #[tauri::command]
 pub(super) async fn save_config(
     app: tauri::AppHandle,
@@ -390,28 +428,78 @@ pub(super) async fn save_config(
     let handle = app.clone();
     let result = blocking(move || {
         config::submitted_version(&config)?;
-        let previous = if let Some(v) = config.get("launch_at_startup") {
-            let previous = platform::read_autostart_config(&handle)?;
-            platform::apply_autostart_config(
-                &handle,
-                v.as_bool().ok_or("开机自启设置必须是布尔值")?,
-            )?;
-            previous
-        } else {
-            None
-        };
-        let result = ServiceClient::call("save_config", &json!({"config":config}));
-        if let Err(error) = &result
-            && let Some(old) = previous
-            && let Err(rollback) = platform::apply_autostart_config(&handle, old)
-        {
-            return Err(format!("{error}；恢复开机自启设置失败：{rollback}"));
-        }
-        result
+        let previous = apply_autostart_from_config(&handle, &config)?;
+        ServiceClient::call("save_config", &json!({"config": config}))
+            .map_err(|error| rollback_autostart_if_needed(&handle, previous, error))
     })
     .await;
     health::notify(&app);
     result
+}
+
+fn reconcile_filter_autostart(
+    result: Result<FilterUpdateResult, String>,
+    previous: Option<bool>,
+    authoritative: impl FnOnce() -> Result<bool, String>,
+    apply: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<FilterUpdateResult, String> {
+    if let Some(previous) = previous
+        && !result.as_ref().is_ok_and(|r| r.config_committed)
+        && let Err(error) = apply(authoritative().unwrap_or(previous))
+    {
+        let cause = match result {
+            Ok(value) => value.message,
+            Err(cause) => cause,
+        };
+        return Err(format!("{cause}；恢复开机自启设置失败：{error}"));
+    }
+    result
+}
+
+#[test]
+fn filter_autostart_respects_commit_result_and_falls_back_to_previous() {
+    let uncommitted = FilterUpdateResult {
+        task_id: Some("cancelled".into()),
+        config_committed: false,
+        status: dns::empty_status(
+            &AppConfig::default(),
+            false,
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+        ),
+        updated: 0,
+        failed: 0,
+        cancelled: 0,
+        message: String::new(),
+    };
+    for (read, expected) in [(Ok(true), true), (Err("断连".into()), false)] {
+        let mut applied = None;
+        let result = reconcile_filter_autostart(
+            Ok(uncommitted.clone()),
+            Some(false),
+            || read,
+            |v| {
+                applied = Some(v);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!result.config_committed);
+        assert_eq!(applied, Some(expected));
+    }
+    let committed = FilterUpdateResult {
+        config_committed: true,
+        ..uncommitted
+    };
+    reconcile_filter_autostart(
+        Ok(committed),
+        Some(false),
+        || unreachable!(),
+        |_| unreachable!(),
+    )
+    .unwrap();
 }
 
 #[tauri::command]
@@ -419,15 +507,32 @@ pub(super) async fn update_filters(
     app: tauri::AppHandle,
     config: config::ConfigFields,
     filter_ids: Option<Vec<String>>,
+    task_id: Option<String>,
+    ticket: Option<String>,
 ) -> Result<FilterUpdateResult, String> {
-    let result = rpc(
-        "update_filters",
-        json!({"config":config,"filter_ids":filter_ids}),
-    )
+    let handle = app.clone();
+    let result = blocking(move || {
+        config::submitted_version(&config)?;
+        // 与 save_config 保持一致：手动清单更新提交完整配置时同步应用开机自启。
+        let previous = apply_autostart_from_config(&handle, &config)?;
+        let result = ServiceClient::call::<_, FilterUpdateResult>(
+            "update_filters",
+            &json!({"config": config, "filter_ids": filter_ids, "task_id": task_id, "ticket": ticket}),
+        );
+        // 预取消也会正常返回。只有服务确认提交，才可保留先行应用的自启设置。
+        reconcile_filter_autostart(result, previous, || {
+            ServiceClient::call::<_, AppConfig>("get_config", &json!({}))
+                .map(|cfg| cfg.launch_at_startup)
+        }, |enabled| platform::apply_autostart_config(&handle, enabled))
+    })
     .await?;
     health::notify(&app);
-    let latest: AppConfig = rpc("get_config", json!({})).await?;
-    let _ = app.emit("filters-updated", &latest.filters);
+    // 用于通知监听器的附加读取失败绝不能把已提交成功的更新结果覆写成错误。
+    if result.config_committed
+        && let Ok(latest) = rpc::<AppConfig>("get_config", json!({})).await
+    {
+        let _ = app.emit("filters-updated", &latest.filters);
+    }
     Ok(result)
 }
 

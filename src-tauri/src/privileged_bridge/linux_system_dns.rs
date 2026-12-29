@@ -232,19 +232,20 @@ fn take_over_system_dns_unlocked(state: Arc<AppState>) -> Result<LinuxSystemDnsS
         replace_symlink_atomic(Path::new(RESOLV_CONF), Path::new(RESOLVED_RESOLV_CONF))?;
         restart_resolved()?;
         ensure_port_53_is_free()?;
-        // stub 已经让开，这时才绑得上通配 53
-        SystemDnsRuntime {
+        // stub 已经让开，这时才绑得上通配 53；先以未提交态启动，待全部验证和状态持久化成功后再发布。
+        let applied_config = SystemDnsRuntime {
             enabled: true,
             listen_port: 53,
             was_running: true,
         }
-        .apply(&state)?;
+        .apply_uncommitted(&state)?;
         verify_dns_runtime(&config)?;
         verify_system_resolver()?;
         transaction.effective = true;
         transaction.pending = false;
         transaction.original_runtime = None;
-        write_state(&state.default_data_dir, &transaction)
+        write_state(&state.default_data_dir, &transaction)?;
+        state.commit_config(applied_config)
     })();
 
     match result {
@@ -293,18 +294,34 @@ fn restore_system_dns_unlocked(
         .map_err(|_| "DNS 运行状态更新任务异常")?;
     begin_restore(&mut transaction, preserve_desired);
     write_state(data_dir, &transaction)?;
+    let mut applied_config = None;
     let result = if let Some(original) = transaction.original_runtime {
         original.rollback(state, || restore_files_and_resolver(&mut transaction))
     } else {
-        SystemDnsRuntime {
+        match (SystemDnsRuntime {
             enabled: false,
             listen_port: state.current_config()?.listen_port,
             was_running: false,
+        })
+        .apply_uncommitted(state)
+        {
+            Ok(config) => {
+                applied_config = Some(config);
+                restore_files_and_resolver(&mut transaction)
+            }
+            Err(error) => Err(error),
         }
-        .apply(state)
-        .and_then(|()| restore_files_and_resolver(&mut transaction))
     };
-    persist_restore_result(data_dir, &mut transaction, result)?;
+    let persisted = persist_restore_result(data_dir, &mut transaction, result);
+    if let Some(config) = applied_config {
+        if persisted.is_ok() {
+            state.commit_config(config)?;
+        } else {
+            // 非回滚分支已将 enabled=false 写入数据库并停机，保持已提交快照与实际状态一致。
+            let _ = state.commit_config(config);
+        }
+    }
+    persisted?;
     system_dns_status_unlocked(data_dir)
 }
 
