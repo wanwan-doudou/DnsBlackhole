@@ -603,15 +603,15 @@ export function QueryLogsView() {
 
       {/* 日志主表 */}
       <section className="data-table-wrap">
-        <table className="data-table">
+        <table className="data-table query-log-table">
           <thead>
             <tr>
-              <th style={{ width: 108 }}>{t("时间")}</th>
+              <th style={{ width: 100 }}>{t("时间")}</th>
               <th>{t("请求域名")}</th>
-              <th style={{ width: 92 }}>{t("类型")}</th>
-              <th style={{ width: 256 }}>{t("响应结果")}</th>
-              <th style={{ width: 150 }}>{t("客户端")}</th>
-              <th style={{ width: 88, textAlign: "right" }}>{t("耗时")}</th>
+              <th style={{ width: 108 }}>{t("类型")}</th>
+              <th style={{ width: "25%" }}>{t("响应结果")}</th>
+              <th style={{ width: 136 }}>{t("客户端")}</th>
+              <th style={{ width: 96, textAlign: "right" }}>{t("耗时")}</th>
             </tr>
           </thead>
           <tbody>
@@ -660,6 +660,7 @@ export function QueryLogsView() {
                                 ? "var(--warning-text)"
                                 : "var(--success-text)",
                             marginTop: 2,
+                            wordBreak: "break-all",
                           }}
                         >
                           {record.matched_rule}
@@ -712,14 +713,23 @@ export function QueryLogsView() {
                       </div>
                     </td>
                     <td>
-                      <div style={{ fontWeight: 520 }}>{client.primary}</div>
+                      <div className="query-log-client-primary" style={{ fontWeight: 520 }} title={client.primary}>
+                        {client.primary}
+                      </div>
                       {client.secondary && (
-                        <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                        <div
+                          className="mono query-log-client-secondary"
+                          style={{ fontSize: 11.5, color: "var(--text-muted)" }}
+                          title={client.secondary}
+                        >
                           {client.secondary}
                         </div>
                       )}
                     </td>
-                    <td className="tabular-nums" style={{ textAlign: "right", color: "var(--text-secondary)" }}>
+                    <td
+                      className="tabular-nums"
+                      style={{ textAlign: "right", color: "var(--text-secondary)", whiteSpace: "nowrap" }}
+                    >
                       {duration !== null ? formatElapsedMs(duration) : "-"}
                     </td>
                   </tr>

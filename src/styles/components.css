@@ -194,6 +194,7 @@
   background: var(--bg-surface-subtle);
   color: var(--text-secondary);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .status-badge.success {
@@ -314,6 +315,7 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1;
 }
 
 .setting-row-title {
@@ -326,7 +328,6 @@
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.45;
-  max-width: 62ch;
 }
 
 .switch-control {
@@ -765,6 +766,27 @@
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
   color: var(--text-primary);
+}
+
+.data-table td.tabular-nums {
+  white-space: nowrap;
+}
+
+/* 查询日志表使用固定列布局，确保长 DoH 上游地址按省略号截断而不撑爆右侧耗时列 */
+.query-log-table {
+  table-layout: fixed;
+  min-width: 780px;
+}
+
+.query-log-table td {
+  min-width: 0;
+}
+
+.query-log-client-primary,
+.query-log-client-secondary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .data-table tbody tr:last-child td {
